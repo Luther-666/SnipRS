@@ -17,7 +17,9 @@ use windows::Win32::UI::Shell::{
     FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellLinkW,
     SIGDN_FILESYSPATH, ShellExecuteW, ShellLink,
 };
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, SW_SHOWNORMAL, WM_CLOSE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, PostMessageW, SW_SHOWNORMAL, WM_APP, WM_CLOSE,
+};
 use windows::core::{Interface, PCWSTR, w};
 
 pub const APP_NAME: &str = "SnipRS";
@@ -28,7 +30,10 @@ const UNINSTALL_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Unins
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const REG_APPS_KEY: &str = "Software\\RegisteredApplications";
 const CAPABILITIES_KEY: &str = "Software\\SnipRS\\Capabilities";
+const FILE_ASSOCIATIONS: [&str; 4] = [".png", ".jpg", ".jpeg", ".bmp"];
 const EDITOR_CLASS: PCWSTR = w!("SnipRS_EditorWindow");
+const WM_REMOTE_ACTION: u32 = WM_APP + 11;
+const REMOTE_EXIT: usize = 7;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone, Debug)]
@@ -331,35 +336,61 @@ fn reg_delete_tree(subkey: &str) {
     }
 }
 
+fn find_editor_window() -> Option<HWND> {
+    // SAFETY: Queries top-level window handle by static NUL-terminated class name.
+    unsafe { FindWindowW(EDITOR_CLASS, None) }
+        .ok()
+        .filter(|h| !h.is_invalid())
+}
+
 /// Gracefully closes any running SnipRS instance so its binary is not file-locked.
+/// Sends `WM_REMOTE_ACTION(REMOTE_EXIT)` first for v0.2.0+ (where `WM_CLOSE` hides to tray),
+/// falling back to `WM_CLOSE` after ~1s for older v0.1.0 builds.
 pub fn stop_running_sniprs() {
-    // SAFETY: Finds SnipRS main window by class name and posts standard WM_CLOSE.
-    let found = unsafe {
-        if let Ok(hwnd) = FindWindowW(EDITOR_CLASS, None)
-            && !hwnd.is_invalid()
-        {
-            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-            true
-        } else {
-            false
-        }
-    };
-    if !found {
+    let Some(mut target_hwnd) = find_editor_window() else {
         return;
+    };
+
+    let mut target_since = Instant::now();
+    let deadline = target_since + Duration::from_secs(3);
+    let mut sent_close_fallback = false;
+
+    // SAFETY: Posts SnipRS exit command to the discovered SnipRS window.
+    unsafe {
+        let _ = PostMessageW(
+            target_hwnd,
+            WM_REMOTE_ACTION,
+            WPARAM(REMOTE_EXIT),
+            LPARAM(0),
+        );
     }
 
-    let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(80));
-        // SAFETY: Checks whether the SnipRS window has finished closing.
-        let still_open = unsafe {
-            FindWindowW(EDITOR_CLASS, None)
-                .map(|h| !h.is_invalid())
-                .unwrap_or(false)
-        };
-        if !still_open {
+        let Some(current) = find_editor_window() else {
             std::thread::sleep(Duration::from_millis(120));
             break;
+        };
+
+        if current != target_hwnd {
+            target_hwnd = current;
+            target_since = Instant::now();
+            sent_close_fallback = false;
+            // SAFETY: Posts SnipRS exit command to the next remaining SnipRS window.
+            unsafe {
+                let _ = PostMessageW(
+                    target_hwnd,
+                    WM_REMOTE_ACTION,
+                    WPARAM(REMOTE_EXIT),
+                    LPARAM(0),
+                );
+            }
+        } else if !sent_close_fallback && target_since.elapsed() >= Duration::from_secs(1) {
+            sent_close_fallback = true;
+            // SAFETY: Falls back to standard WM_CLOSE for older v0.1.0 SnipRS builds.
+            unsafe {
+                let _ = PostMessageW(target_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
         }
     }
 }
@@ -426,16 +457,13 @@ fn register_default_app_for(exe_path: &Path) -> Result<(), String> {
         Some("ms-screensketch"),
         "SnipRS.ScreenSketch",
     )?;
-    reg_set_sz(
-        &format!("{CAPABILITIES_KEY}\\FileAssociations"),
-        Some(".png"),
-        "SnipRS.Image",
-    )?;
-    reg_set_sz(
-        &format!("{CAPABILITIES_KEY}\\FileAssociations"),
-        Some(".bmp"),
-        "SnipRS.Image",
-    )?;
+    for ext in FILE_ASSOCIATIONS {
+        reg_set_sz(
+            &format!("{CAPABILITIES_KEY}\\FileAssociations"),
+            Some(ext),
+            "SnipRS.Image",
+        )?;
+    }
 
     for (prog_id, friendly, cmd, is_url) in [
         (
@@ -730,5 +758,14 @@ mod tests {
     fn default_install_dir_ends_with_sniprs() {
         let d = default_install_dir();
         assert_eq!(d.file_name().and_then(|n| n.to_str()), Some(APP_NAME));
+    }
+
+    #[test]
+    fn remote_exit_protocol_and_file_associations_match_v020_spec() {
+        assert_eq!(REMOTE_EXIT, 7);
+        assert_eq!(WM_REMOTE_ACTION, WM_APP + 11);
+        assert_eq!(FILE_ASSOCIATIONS, [".png", ".jpg", ".jpeg", ".bmp"]);
+        assert!(!is_safe_install_dir(Path::new("")));
+        assert!(!is_safe_install_dir(Path::new(r"C:\")));
     }
 }

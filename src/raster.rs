@@ -39,6 +39,9 @@ pub enum ToolKind {
     Ellipse,
     Line,
     Redact,
+    Blur,
+    Text,
+    Step,
     Crop,
 }
 
@@ -157,6 +160,22 @@ pub enum Annotation {
         rect: RectI,
         block_size: u32,
     },
+    Blur {
+        rect: RectI,
+        radius: u32,
+    },
+    Text {
+        pos: PointF,
+        text: String,
+        color: Color,
+        font_size: f32,
+    },
+    Step {
+        pos: PointF,
+        number: u32,
+        color: Color,
+        radius: f32,
+    },
 }
 
 impl Annotation {
@@ -227,7 +246,37 @@ impl Annotation {
                     bottom: (start.y.max(end.y) + pad).ceil() as i32,
                 }
             }
-            Self::Redact { rect, .. } => rect.inflate(2),
+            Self::Redact { rect, .. } | Self::Blur { rect, .. } => rect.inflate(2),
+            Self::Text {
+                pos,
+                text,
+                font_size,
+                ..
+            } => {
+                let (w, h) = crate::win_gdi::measure_multiline_text(text, *font_size, false);
+                let x = pos.x.floor() as i32;
+                let y = pos.y.floor() as i32;
+                RectI {
+                    left: x - 2,
+                    top: y - 2,
+                    right: x + w + 4,
+                    bottom: y + h + 4,
+                }
+            }
+            Self::Step { pos, radius, .. } => {
+                let r = if radius.is_finite() {
+                    radius.clamp(6.0, 200.0)
+                } else {
+                    15.0
+                };
+                let pad = r + 4.0;
+                RectI {
+                    left: (pos.x - pad).floor() as i32,
+                    top: (pos.y - pad).floor() as i32,
+                    right: (pos.x + pad).ceil() as i32,
+                    bottom: (pos.y + pad).ceil() as i32,
+                }
+            }
         }
     }
 }
@@ -274,6 +323,19 @@ impl AnnotationStack {
 
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
+    }
+
+    pub fn next_step_number(&self) -> u32 {
+        let max_step = self
+            .items
+            .iter()
+            .filter_map(|ann| match ann {
+                Annotation::Step { number, .. } => Some(*number),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        max_step.saturating_add(1)
     }
 
     pub fn bake(&self, base: &ImageBuf, preview: Option<&Annotation>) -> ImageBuf {
@@ -335,6 +397,104 @@ pub fn render_annotation(img: &mut ImageBuf, ann: &Annotation) {
                 *block_size,
             );
         }
+        Annotation::Blur { rect, radius } => {
+            img.blur_region(rect.left, rect.top, rect.right, rect.bottom, *radius);
+        }
+        Annotation::Text {
+            pos,
+            text,
+            color,
+            font_size,
+        } => {
+            crate::win_gdi::rasterize_text_to_image(
+                img, *pos, text, *font_size, false, *color, true,
+            );
+        }
+        Annotation::Step {
+            pos,
+            number,
+            color,
+            radius,
+        } => draw_step_badge(img, *pos, *number, *color, *radius),
+    }
+}
+
+fn draw_step_badge(img: &mut ImageBuf, pos: PointF, number: u32, color: Color, radius: f32) {
+    if !pos.x.is_finite() || !pos.y.is_finite() {
+        return;
+    }
+    let r = if radius.is_finite() {
+        radius.clamp(6.0, 200.0)
+    } else {
+        15.0
+    };
+    let ring_w = 1.5f32;
+    let outer_r = r + ring_w;
+
+    let luma = 0.299 * f32::from(color.r) + 0.587 * f32::from(color.g) + 0.114 * f32::from(color.b);
+    let ring_color = if luma > 220.0 {
+        Color::rgb(24, 24, 27)
+    } else {
+        Color::rgb(255, 255, 255)
+    };
+    let text_color = if luma > 185.0 {
+        Color::rgb(24, 24, 27)
+    } else {
+        Color::rgb(255, 255, 255)
+    };
+
+    let x0 = ((pos.x - outer_r - 1.5).floor() as i32).max(0);
+    let y0 = ((pos.y - outer_r - 1.5).floor() as i32).max(0);
+    let x1 = ((pos.x + outer_r + 1.5).ceil() as i32).min(img.width as i32);
+    let y1 = ((pos.y + outer_r + 1.5).ceil() as i32).min(img.height as i32);
+
+    let outer_bound_sq = (outer_r + 0.5) * (outer_r + 0.5);
+    for py in y0..y1 {
+        let dy = py as f32 + 0.5 - pos.y;
+        let dy2 = dy * dy;
+        for px in x0..x1 {
+            let dx = px as f32 + 0.5 - pos.x;
+            let d2 = dx * dx + dy2;
+            if d2 >= outer_bound_sq {
+                continue;
+            }
+            let d = d2.sqrt();
+            let outer_cov = (outer_r + 0.5 - d).clamp(0.0, 1.0);
+            if outer_cov <= 0.0 {
+                continue;
+            }
+            let inner_cov = (r + 0.5 - d).clamp(0.0, 1.0);
+            let inv_t = 1.0 - inner_cov;
+            let rr = (f32::from(color.r) * inner_cov + f32::from(ring_color.r) * inv_t)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let rg = (f32::from(color.g) * inner_cov + f32::from(ring_color.g) * inv_t)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let rb = (f32::from(color.b) * inner_cov + f32::from(ring_color.b) * inv_t)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let eff_a = f32::from(color.a) * inner_cov + f32::from(ring_color.a) * inv_t;
+            let ra = (outer_cov * eff_a).round().clamp(0.0, 255.0) as u8;
+            img.blend_pixel_rgba(px, py, rr, rg, rb, ra);
+        }
+    }
+
+    let label = number.to_string();
+    let font_size = match label.len() {
+        1 => (r * 1.15).clamp(10.0, 48.0),
+        2 => (r * 0.92).clamp(9.0, 40.0),
+        _ => (r * 0.72).clamp(8.0, 32.0),
+    };
+    let (tw, th) = crate::win_gdi::measure_multiline_text(&label, font_size, true);
+    if tw > 0 && th > 0 {
+        let text_pos = PointF {
+            x: pos.x - tw as f32 * 0.5,
+            y: pos.y - th as f32 * 0.5,
+        };
+        crate::win_gdi::rasterize_text_to_image(
+            img, text_pos, &label, font_size, true, text_color, false,
+        );
     }
 }
 
@@ -1051,5 +1211,186 @@ mod tests {
         });
         let baked = stack.bake(&base, None);
         assert_eq!(baked.pixel_rgba(0, 0), baked.pixel_rgba(2, 2));
+    }
+
+    #[test]
+    fn step_and_text_annotations_render_and_undo_redo() {
+        let mut base = ImageBuf::new_filled(160, 120, 30, 30, 30, 255).unwrap();
+        // Sharp edge in top-right quadrant for blur verification
+        for y in 10..40 {
+            for x in 120..150 {
+                base.set_pixel_bgra(x, y, 240, 240, 240, 255);
+            }
+        }
+
+        let mut stack = AnnotationStack::default();
+
+        // 1. Multi-line Text annotation
+        let text_ann = Annotation::Text {
+            pos: PointF { x: 10.0, y: 10.0 },
+            text: "Line 1\nLine 2".to_owned(),
+            color: Color::rgb(255, 255, 255),
+            font_size: 18.0,
+        };
+        let tb = text_ann.bounds();
+        assert!(tb.width() > 20 && tb.height() > 25, "text bounds={tb:?}");
+        stack.push(text_ann);
+
+        // 2. Step badge on red fill (expects white outer ring and white bold digit)
+        let step_ann = Annotation::Step {
+            pos: PointF { x: 50.0, y: 80.0 },
+            number: 1,
+            color: Color::rgb(239, 68, 68),
+            radius: 16.0,
+        };
+        let sb = step_ann.bounds();
+        assert!(
+            sb.contains(50, 80) && sb.width() >= 36,
+            "step bounds={sb:?}"
+        );
+        stack.push(step_ann);
+
+        // 3. Blur annotation over sharp vertical edge at x = 120
+        let blur_ann = Annotation::Blur {
+            rect: RectI::normalized(105, 10, 140, 40),
+            radius: 5,
+        };
+        let bb = blur_ann.bounds();
+        assert!(bb.contains(120, 25), "blur bounds={bb:?}");
+        stack.push(blur_ann);
+
+        let baked = stack.bake(&base, None);
+
+        // Verify multi-line text painted bright pixels inside its bounding box
+        let mut bright_text_px = 0usize;
+        for y in (tb.top.max(0) as u32)..(tb.bottom.min(120) as u32) {
+            for x in (tb.left.max(0) as u32)..(tb.right.min(160) as u32) {
+                let px = baked.pixel_rgba(x, y).unwrap();
+                if px[0] > 180 && px[1] > 180 && px[2] > 180 {
+                    bright_text_px += 1;
+                }
+            }
+        }
+        assert!(
+            bright_text_px >= 20,
+            "expected rendered text pixels, found {bright_text_px}"
+        );
+
+        // Verify step badge has red fill interior, white contrast ring, and white digit pixels
+        let mut red_px = 0usize;
+        let mut white_center_px = 0usize;
+        for y in 64..96 {
+            for x in 34..66 {
+                let dx = x as f32 + 0.5 - 50.0;
+                let dy = y as f32 + 0.5 - 80.0;
+                let d = dx.hypot(dy);
+                let px = baked.pixel_rgba(x, y).unwrap();
+                if d < 13.0 {
+                    if px[0] > 200 && px[1] < 110 && px[2] < 110 {
+                        red_px += 1;
+                    } else if px[0] > 200 && px[1] > 200 && px[2] > 200 {
+                        white_center_px += 1;
+                    }
+                }
+            }
+        }
+        assert!(red_px > 100, "expected red circle fill, found {red_px}");
+        assert!(
+            white_center_px > 5,
+            "expected white step digit inside circle, found {white_center_px}"
+        );
+        // Outer ring at distance ~16.75px from (50, 80) -> (66, 80) or (67, 80)
+        let ring_px = baked.pixel_rgba(66, 80).unwrap();
+        assert!(
+            ring_px[0] > 200 && ring_px[1] > 200 && ring_px[2] > 200,
+            "expected white contrast ring at (66,80), got {ring_px:?}"
+        );
+
+        // Verify white badge uses dark contrast outer ring and dark digit
+        let mut white_badge_img = ImageBuf::new_filled(80, 80, 140, 140, 140, 255).unwrap();
+        render_annotation(
+            &mut white_badge_img,
+            &Annotation::Step {
+                pos: PointF { x: 40.0, y: 40.0 },
+                number: 12,
+                color: Color::rgb(255, 255, 255),
+                radius: 16.0,
+            },
+        );
+        let dark_ring_px = white_badge_img.pixel_rgba(56, 40).unwrap();
+        assert!(
+            dark_ring_px[0] < 60 && dark_ring_px[1] < 60 && dark_ring_px[2] < 60,
+            "expected dark contrast ring on white badge at (56,40), got {dark_ring_px:?}"
+        );
+
+        // Verify blur smoothed the sharp edge at x=120 while preserving outside pixel (145, 25)
+        let blurred_edge = baked.pixel_rgba(120, 25).unwrap();
+        assert!(
+            blurred_edge[0] > 50 && blurred_edge[0] < 220,
+            "expected blurred edge at (120,25), got {blurred_edge:?}"
+        );
+        assert_eq!(baked.pixel_rgba(145, 25), base.pixel_rgba(145, 25));
+
+        // Undo all 3 annotations -> must match base byte-for-byte
+        assert!(stack.undo());
+        assert!(stack.undo());
+        assert!(stack.undo());
+        assert!(!stack.can_undo());
+        assert_eq!(stack.bake(&base, None), base);
+
+        // Redo all 3 -> must match baked byte-for-byte
+        assert!(stack.redo());
+        assert!(stack.redo());
+        assert!(stack.redo());
+        assert!(!stack.can_redo());
+        assert_eq!(stack.bake(&base, None), baked);
+    }
+
+    #[test]
+    fn next_step_number_tracks_undo_and_redo() {
+        let mut stack = AnnotationStack::default();
+        assert_eq!(stack.next_step_number(), 1);
+
+        // Non-step annotation must not advance step counter
+        stack.push(Annotation::Line {
+            start: PointF { x: 0.0, y: 0.0 },
+            end: PointF { x: 10.0, y: 10.0 },
+            color: Color::rgb(255, 0, 0),
+            width: 2.0,
+        });
+        assert_eq!(stack.next_step_number(), 1);
+
+        for n in 1..=3 {
+            stack.push(Annotation::Step {
+                pos: PointF {
+                    x: n as f32 * 20.0,
+                    y: 20.0,
+                },
+                number: n,
+                color: Color::rgb(239, 68, 68),
+                radius: 15.0,
+            });
+            assert_eq!(stack.next_step_number(), n + 1);
+        }
+
+        // Undo #3 -> next should be #3
+        assert!(stack.undo());
+        assert_eq!(stack.next_step_number(), 3);
+
+        // Undo #2 -> next should be #2
+        assert!(stack.undo());
+        assert_eq!(stack.next_step_number(), 2);
+
+        // Redo #2 -> next should be #3
+        assert!(stack.redo());
+        assert_eq!(stack.next_step_number(), 3);
+
+        // Redo #3 -> next should be #4
+        assert!(stack.redo());
+        assert_eq!(stack.next_step_number(), 4);
+
+        // Clear -> resets to #1
+        stack.clear();
+        assert_eq!(stack.next_step_number(), 1);
     }
 }

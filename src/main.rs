@@ -8,8 +8,11 @@ mod image_buf;
 mod integration;
 mod ocr;
 mod overlay;
+mod pin;
 mod raster;
 mod storage;
+mod theme;
+mod views;
 mod win_gdi;
 
 use std::path::PathBuf;
@@ -19,8 +22,8 @@ use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 
 use crate::editor::{
     EditorLaunch, REMOTE_COLOR_PICK, REMOTE_FREEFORM_SNIP, REMOTE_FULL_INSTANT, REMOTE_RECT_SNIP,
-    REMOTE_SHOW_EDITOR, REMOTE_WINDOW_SNIP, load_cli_image, run_editor,
-    try_notify_running_instance,
+    REMOTE_SHOW_EDITOR, REMOTE_WINDOW_SNIP, is_instance_running, load_cli_image, run_editor,
+    try_notify_running_instance, try_open_in_running_instance,
 };
 use crate::error::{SnipError, SnipResult};
 use crate::integration::ProtocolAction;
@@ -155,7 +158,7 @@ OPTIONS:\n\
   --snip <mode>                  Start capture immediately (rect|window|freeform|fullscreen|color)\n\
   --delay <0-10>                 Delay in seconds before freezing screen\n\
   --tray                         Start silently in System Tray (PrtSc = Rect, Win+PrtSc = Fullscreen)\n\
-  --open <path>                  Open a PNG/BMP image in the annotation editor\n\
+  --open <path>                  Open a PNG/JPG/BMP image in the annotation editor\n\
   --uri <uri>                    Handle ms-screenclip: / ms-screensketch: protocol activation\n\
   --register-default-app         Register SnipRS in Windows Default Apps (HKCU) & open Settings\n\
   --unregister-default-app       Remove SnipRS from Windows Default Apps (HKCU)\n\
@@ -172,10 +175,12 @@ GLOBAL SHORTCUTS (while running or in --tray):\n\
   Win+PrtSc                      Instant Fullscreen Save (Pictures\\Screenshots) + Copy to Clipboard\n\
   Ctrl+Shift+S                   Snip overlay (last selected mode)\n\n\
 EDITOR SHORTCUTS:\n\
-  Ctrl+N / Ctrl+C / Ctrl+S       New Snip / Copy / Save As\n\
+  Ctrl+N / Ctrl+P                New Snip / Pin to Screen (Always-on-Top)\n\
+  Ctrl+C / Ctrl+S / Ctrl+O       Copy / Save As / Open Image\n\
   Ctrl+Z / Ctrl+Y                Undo / Redo\n\
   Ctrl+Shift+T                   OCR Copy Text (built-in Windows OS OCR)\n\
-  1..8                           Select tool (Pen, HiLite, Arrow, Rect, Oval, Line, Redact, Crop)",
+  Ctrl+0 / Ctrl+1                Zoom Fit / 100%\n\
+  1..9, 0, C                     Tools (Pen, HiLite, Arrow, Rect, Oval, Line, Mosaic, Blur, Text, Step, Crop)",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -209,7 +214,7 @@ fn run() -> SnipResult<()> {
         attach_parent_console_if_available();
         let exe = integration::register_default_app()?;
         println!(
-            "Registered SnipRS ({}) in HKCU Default Apps (ms-screenclip, ms-screensketch, .png, .bmp).",
+            "Registered SnipRS ({}) in HKCU Default Apps (ms-screenclip, ms-screensketch, .png, .jpg, .jpeg, .bmp).",
             exe.display()
         );
         integration::open_default_apps_settings();
@@ -280,13 +285,20 @@ fn run() -> SnipResult<()> {
         return Ok(());
     }
 
-    // Handle Windows Default Apps protocol activation (ms-screenclip: / ms-screensketch:)
+    // Strict single-instance IPC: forward to any already-running SnipRS instance cleanly.
     let mut start_with_snip = cli.snip_mode;
     if let Some(ref uri) = cli.uri {
         match integration::parse_protocol_uri(uri) {
             ProtocolAction::Snip(mode) => {
-                if try_notify_running_instance(mode_to_remote(mode)) {
-                    return Ok(());
+                if is_instance_running() {
+                    if let Some(d) = cli.delay
+                        && d > 0
+                    {
+                        std::thread::sleep(std::time::Duration::from_secs(u64::from(d)));
+                    }
+                    if try_notify_running_instance(mode_to_remote(mode)) {
+                        return Ok(());
+                    }
                 }
                 start_with_snip = Some(mode);
             }
@@ -296,10 +308,26 @@ fn run() -> SnipResult<()> {
                 }
             }
         }
-    } else if let Some(mode) = start_with_snip
-        && cli.delay.is_none()
-        && try_notify_running_instance(mode_to_remote(mode))
-    {
+    } else if let Some(ref p) = cli.open {
+        if try_open_in_running_instance(p) {
+            return Ok(());
+        }
+    } else if let Some(mode) = start_with_snip {
+        if is_instance_running() {
+            if let Some(d) = cli.delay
+                && d > 0
+            {
+                std::thread::sleep(std::time::Duration::from_secs(u64::from(d)));
+            }
+            if try_notify_running_instance(mode_to_remote(mode)) {
+                return Ok(());
+            }
+        }
+    } else if cli.tray {
+        if is_instance_running() {
+            return Ok(());
+        }
+    } else if try_notify_running_instance(REMOTE_SHOW_EDITOR) {
         return Ok(());
     }
 

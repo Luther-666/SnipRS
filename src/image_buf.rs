@@ -2,6 +2,14 @@ use std::fs;
 use std::io::Cursor;
 use std::path::Path;
 
+use windows::Graphics::Imaging::{
+    BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, BitmapTransform, ColorManagementMode,
+    ExifOrientationMode,
+};
+use windows::Security::Cryptography::CryptographicBuffer;
+use windows::Storage::Streams::InMemoryRandomAccessStream;
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+
 use crate::error::{SnipError, SnipResult};
 
 /// Top-down 32-bit BGRA image buffer matching Win32 DIBSection native layout.
@@ -260,6 +268,141 @@ impl ImageBuf {
         }
     }
 
+    /// Apply a fast 3-pass separable box blur (Gaussian approximation) inside `[x0..x1, y0..y1]`.
+    /// Runs in O(W_rect * H_rect) independent of radius using clamped sliding sums per B/G/R/A
+    /// channel. Pixels outside the region are never modified; empty/OOB rects are safe no-ops.
+    pub fn blur_region(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, radius: u32) {
+        if radius == 0 || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let rx0 = x0.clamp(0, self.width as i32) as usize;
+        let ry0 = y0.clamp(0, self.height as i32) as usize;
+        let rx1 = x1.clamp(0, self.width as i32) as usize;
+        let ry1 = y1.clamp(0, self.height as i32) as usize;
+        if rx1 <= rx0 || ry1 <= ry0 {
+            return;
+        }
+        let rw = rx1 - rx0;
+        let rh = ry1 - ry0;
+        if rw == 1 && rh == 1 {
+            return;
+        }
+
+        let r = (radius as usize).min(256);
+        let win = (2 * r + 1) as u32;
+        let half = win / 2;
+
+        let region_bytes = rw * rh * 4;
+        let mut buf_a = vec![0u8; region_bytes];
+        let mut buf_b = vec![0u8; region_bytes];
+
+        let img_stride = (self.width as usize) * 4;
+        let reg_stride = rw * 4;
+        let x_off = rx0 * 4;
+        for row in 0..rh {
+            let src_start = (ry0 + row) * img_stride + x_off;
+            let dst_start = row * reg_stride;
+            buf_a[dst_start..dst_start + reg_stride]
+                .copy_from_slice(&self.bgra[src_start..src_start + reg_stride]);
+        }
+
+        let mut col_sums = vec![[0u32; 4]; rw];
+        let mult0 = (r + 1) as u32;
+        let last_x = rw - 1;
+        let last_y = rh - 1;
+
+        for _pass in 0..3 {
+            // Horizontal pass: buf_a -> buf_b
+            for y in 0..rh {
+                let row_off = y * reg_stride;
+                let src_row = &buf_a[row_off..row_off + reg_stride];
+                let dst_row = &mut buf_b[row_off..row_off + reg_stride];
+
+                let mut sb = u32::from(src_row[0]) * mult0;
+                let mut sg = u32::from(src_row[1]) * mult0;
+                let mut sr = u32::from(src_row[2]) * mult0;
+                let mut sa = u32::from(src_row[3]) * mult0;
+                for k in 1..=r {
+                    let ko = k.min(last_x) * 4;
+                    sb += u32::from(src_row[ko]);
+                    sg += u32::from(src_row[ko + 1]);
+                    sr += u32::from(src_row[ko + 2]);
+                    sa += u32::from(src_row[ko + 3]);
+                }
+
+                for x in 0..rw {
+                    let doff = x * 4;
+                    dst_row[doff] = ((sb + half) / win) as u8;
+                    dst_row[doff + 1] = ((sg + half) / win) as u8;
+                    dst_row[doff + 2] = ((sr + half) / win) as u8;
+                    dst_row[doff + 3] = ((sa + half) / win) as u8;
+
+                    if x + 1 < rw {
+                        let out_o = x.saturating_sub(r) * 4;
+                        let in_o = (x + r + 1).min(last_x) * 4;
+                        sb = sb + u32::from(src_row[in_o]) - u32::from(src_row[out_o]);
+                        sg = sg + u32::from(src_row[in_o + 1]) - u32::from(src_row[out_o + 1]);
+                        sr = sr + u32::from(src_row[in_o + 2]) - u32::from(src_row[out_o + 2]);
+                        sa = sa + u32::from(src_row[in_o + 3]) - u32::from(src_row[out_o + 3]);
+                    }
+                }
+            }
+
+            // Vertical pass (row-streaming for L1 cache locality): buf_b -> buf_a
+            let row0 = &buf_b[0..reg_stride];
+            for (x, sum) in col_sums.iter_mut().enumerate() {
+                let off = x * 4;
+                sum[0] = u32::from(row0[off]) * mult0;
+                sum[1] = u32::from(row0[off + 1]) * mult0;
+                sum[2] = u32::from(row0[off + 2]) * mult0;
+                sum[3] = u32::from(row0[off + 3]) * mult0;
+            }
+            for k in 1..=r {
+                let ky = k.min(last_y);
+                let src_row = &buf_b[ky * reg_stride..(ky + 1) * reg_stride];
+                for (x, sum) in col_sums.iter_mut().enumerate() {
+                    let off = x * 4;
+                    sum[0] += u32::from(src_row[off]);
+                    sum[1] += u32::from(src_row[off + 1]);
+                    sum[2] += u32::from(src_row[off + 2]);
+                    sum[3] += u32::from(src_row[off + 3]);
+                }
+            }
+
+            for y in 0..rh {
+                let dst_row = &mut buf_a[y * reg_stride..(y + 1) * reg_stride];
+                for (x, sum) in col_sums.iter().enumerate() {
+                    let off = x * 4;
+                    dst_row[off] = ((sum[0] + half) / win) as u8;
+                    dst_row[off + 1] = ((sum[1] + half) / win) as u8;
+                    dst_row[off + 2] = ((sum[2] + half) / win) as u8;
+                    dst_row[off + 3] = ((sum[3] + half) / win) as u8;
+                }
+
+                if y + 1 < rh {
+                    let out_y = y.saturating_sub(r);
+                    let in_y = (y + r + 1).min(last_y);
+                    let out_row = &buf_b[out_y * reg_stride..(out_y + 1) * reg_stride];
+                    let in_row = &buf_b[in_y * reg_stride..(in_y + 1) * reg_stride];
+                    for (x, sum) in col_sums.iter_mut().enumerate() {
+                        let off = x * 4;
+                        sum[0] = sum[0] + u32::from(in_row[off]) - u32::from(out_row[off]);
+                        sum[1] = sum[1] + u32::from(in_row[off + 1]) - u32::from(out_row[off + 1]);
+                        sum[2] = sum[2] + u32::from(in_row[off + 2]) - u32::from(out_row[off + 2]);
+                        sum[3] = sum[3] + u32::from(in_row[off + 3]) - u32::from(out_row[off + 3]);
+                    }
+                }
+            }
+        }
+
+        for row in 0..rh {
+            let src_start = row * reg_stride;
+            let dst_start = (ry0 + row) * img_stride + x_off;
+            self.bgra[dst_start..dst_start + reg_stride]
+                .copy_from_slice(&buf_a[src_start..src_start + reg_stride]);
+        }
+    }
+
     /// Encode image to PNG (RGBA8, lossless, fast compression for low-CPU laptops).
     pub fn encode_png(&self) -> SnipResult<Vec<u8>> {
         if self.width == 0 || self.height == 0 {
@@ -398,10 +541,35 @@ impl ImageBuf {
             Self::decode_png(&bytes)
         } else if bytes.starts_with(b"BM") {
             Self::decode_bmp(&bytes)
+        } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+            || path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+        {
+            Self::decode_jpeg(&bytes)
         } else {
             Err(SnipError::Decode(
-                "Unsupported image format (supported: PNG, BMP)".to_owned(),
+                "Unsupported image format (supported: PNG, JPEG, BMP)".to_owned(),
             ))
+        }
+    }
+
+    /// Lazily decode JPEG bytes via the Windows OS WinRT `BitmapDecoder` on a short-lived MTA
+    /// helper thread so callers on STA or MTA threads never hit `RPC_E_CHANGED_MODE`, while
+    /// keeping cold `--tray` startup memory untouched.
+    pub fn decode_jpeg(bytes: &[u8]) -> SnipResult<Self> {
+        if bytes.is_empty() {
+            return Err(SnipError::Decode("empty JPEG buffer".to_owned()));
+        }
+        let owned = bytes.to_vec();
+        let handle = std::thread::Builder::new()
+            .name("sniprs-jpeg-dec".to_owned())
+            .spawn(move || decode_jpeg_winrt(&owned))
+            .map_err(|e| SnipError::Decode(format!("failed to spawn JPEG decode thread: {e}")))?;
+        match handle.join() {
+            Ok(result) => result,
+            Err(_) => Err(SnipError::Decode("JPEG decode thread panicked".to_owned())),
         }
     }
 
@@ -505,6 +673,90 @@ impl ImageBuf {
     }
 }
 
+struct WinRtMtaGuard(bool);
+
+impl WinRtMtaGuard {
+    fn init() -> Self {
+        // SAFETY: Initializes an MTA WinRT apartment on a short-lived helper thread;
+        // `RoUninitialize` is paired in `Drop` only if initialization succeeded.
+        let ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() };
+        Self(ok)
+    }
+}
+
+impl Drop for WinRtMtaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Paired with successful `RoInitialize` on this thread.
+            unsafe {
+                RoUninitialize();
+            }
+        }
+    }
+}
+
+fn decode_jpeg_winrt(bytes: &[u8]) -> SnipResult<ImageBuf> {
+    let _winrt = WinRtMtaGuard::init();
+
+    let stream = InMemoryRandomAccessStream::new()
+        .map_err(|e| SnipError::Decode(format!("InMemoryRandomAccessStream::new: {e}")))?;
+    let ibuf = CryptographicBuffer::CreateFromByteArray(bytes)
+        .map_err(|e| SnipError::Decode(format!("CryptographicBuffer::CreateFromByteArray: {e}")))?;
+    let write_op = stream
+        .WriteAsync(&ibuf)
+        .map_err(|e| SnipError::Decode(format!("InMemoryRandomAccessStream::WriteAsync: {e}")))?;
+    let _ = write_op
+        .get()
+        .map_err(|e| SnipError::Decode(format!("InMemoryRandomAccessStream::WriteAsync: {e}")))?;
+    stream
+        .Seek(0)
+        .map_err(|e| SnipError::Decode(format!("InMemoryRandomAccessStream::Seek: {e}")))?;
+
+    let decoder_op = BitmapDecoder::CreateAsync(&stream)
+        .map_err(|e| SnipError::Decode(format!("BitmapDecoder::CreateAsync: {e}")))?;
+    let decoder = decoder_op
+        .get()
+        .map_err(|e| SnipError::Decode(format!("BitmapDecoder::CreateAsync: {e}")))?;
+
+    let w = decoder
+        .OrientedPixelWidth()
+        .map_err(|e| SnipError::Decode(format!("BitmapDecoder::OrientedPixelWidth: {e}")))?;
+    let h = decoder
+        .OrientedPixelHeight()
+        .map_err(|e| SnipError::Decode(format!("BitmapDecoder::OrientedPixelHeight: {e}")))?;
+    if w == 0 || h == 0 {
+        return Err(SnipError::Decode(
+            "decoded JPEG has zero dimensions".to_owned(),
+        ));
+    }
+
+    let transform = BitmapTransform::new()
+        .map_err(|e| SnipError::Decode(format!("BitmapTransform::new: {e}")))?;
+    let pixel_op = decoder
+        .GetPixelDataTransformedAsync(
+            BitmapPixelFormat::Bgra8,
+            BitmapAlphaMode::Premultiplied,
+            &transform,
+            ExifOrientationMode::RespectExifOrientation,
+            ColorManagementMode::ColorManageToSRgb,
+        )
+        .map_err(|e| {
+            SnipError::Decode(format!("BitmapDecoder::GetPixelDataTransformedAsync: {e}"))
+        })?;
+    let pixel_data = pixel_op
+        .get()
+        .map_err(|e| SnipError::Decode(format!("PixelDataProvider::get: {e}")))?;
+    let raw = pixel_data
+        .DetachPixelData()
+        .map_err(|e| SnipError::Decode(format!("PixelDataProvider::DetachPixelData: {e}")))?;
+
+    let mut bgra = raw.to_vec();
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    ImageBuf::from_bgra(w, h, bgra)
+}
+
 pub fn checked_byte_len(width: u32, height: u32) -> SnipResult<usize> {
     (width as usize)
         .checked_mul(height as usize)
@@ -598,5 +850,114 @@ mod tests {
         assert_eq!(format_hex(255, 0, 128), "#FF0080");
         assert_eq!(format_rgb(10, 20, 30), "rgb(10, 20, 30)");
         assert_eq!(format_hsl(255, 0, 0), "hsl(0, 100%, 50%)");
+    }
+
+    #[test]
+    fn blur_region_smooths_sharp_edge_and_preserves_outside() {
+        let mut img = ImageBuf::new_filled(32, 32, 0, 0, 0, 255).unwrap();
+        // Paint a sharp vertical step inside the center: left half black, right half white.
+        for y in 0..32 {
+            for x in 16..32 {
+                img.set_pixel_bgra(x, y, 255, 255, 255, 255);
+            }
+        }
+        let original = img.clone();
+
+        img.blur_region(8, 8, 24, 24, 4);
+
+        // Edge inside blurred region must transition smoothly (neither pure 0 nor pure 255).
+        let left_of_edge = img.pixel_rgba(15, 16).unwrap();
+        let right_of_edge = img.pixel_rgba(16, 16).unwrap();
+        assert!(
+            left_of_edge[0] > 30 && left_of_edge[0] < 225,
+            "expected smooth blur at (15,16), got {:?}",
+            left_of_edge
+        );
+        assert!(
+            right_of_edge[0] > 30 && right_of_edge[0] < 225,
+            "expected smooth blur at (16,16), got {:?}",
+            right_of_edge
+        );
+        assert!(
+            left_of_edge[0] < right_of_edge[0],
+            "expected monotonic transition across step"
+        );
+
+        // Every pixel outside [8..24, 8..24] must remain byte-for-byte identical.
+        for y in 0..32 {
+            for x in 0..32 {
+                if !(8..24).contains(&x) || !(8..24).contains(&y) {
+                    assert_eq!(
+                        img.pixel_rgba(x, y),
+                        original.pixel_rgba(x, y),
+                        "outside pixel ({x},{y}) was modified"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blur_region_handles_empty_and_out_of_bounds_rects() {
+        let mut img = ImageBuf::new_filled(12, 12, 10, 20, 30, 255).unwrap();
+        img.set_pixel_bgra(5, 5, 200, 150, 100, 255);
+        let original = img.clone();
+
+        // 0x0, inverted, zero-radius, completely out-of-bounds, and 1x1 must be safe no-ops.
+        img.blur_region(4, 4, 4, 4, 5);
+        img.blur_region(8, 8, 2, 2, 5);
+        img.blur_region(0, 0, 12, 12, 0);
+        img.blur_region(-50, -50, -5, -5, 6);
+        img.blur_region(50, 50, 100, 100, 6);
+        img.blur_region(5, 5, 6, 6, 8);
+        assert_eq!(img, original);
+
+        // Partially out-of-bounds rect must clamp cleanly and blur without panicking.
+        img.blur_region(-10, -10, 8, 8, 3);
+        let center = img.pixel_rgba(5, 5).unwrap();
+        assert!(
+            center[0] < 100,
+            "expected clamped OOB blur to soften spike at (5,5), got {:?}",
+            center
+        );
+        // Pixels outside clamped [0..8, 0..8] remain untouched.
+        assert_eq!(img.pixel_rgba(9, 9), original.pixel_rgba(9, 9));
+    }
+
+    #[test]
+    fn jpeg_roundtrip_decode_matches_dimensions_and_pixels() {
+        let mut img = ImageBuf::new_filled(24, 16, 40, 120, 220, 255).unwrap();
+        for y in 4..12 {
+            for x in 6..18 {
+                img.set_pixel_bgra(x, y, 210, 60, 30, 255);
+            }
+        }
+        let jpg_bytes = img.encode_jpeg(95).unwrap();
+        assert!(jpg_bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+        let decoded = ImageBuf::decode_jpeg(&jpg_bytes).unwrap();
+        assert_eq!((decoded.width, decoded.height), (24, 16));
+
+        // Background corner should closely match (R=220, G=120, B=40, A=255)
+        let bg = decoded.pixel_rgba(1, 1).unwrap();
+        assert_eq!(bg[3], 255);
+        assert!((i32::from(bg[0]) - 220).abs() <= 15, "bg={bg:?}");
+        assert!((i32::from(bg[1]) - 120).abs() <= 15, "bg={bg:?}");
+        assert!((i32::from(bg[2]) - 40).abs() <= 15, "bg={bg:?}");
+
+        // Interior patch should closely match (R=30, G=60, B=210, A=255)
+        let fg = decoded.pixel_rgba(12, 8).unwrap();
+        assert_eq!(fg[3], 255);
+        assert!((i32::from(fg[0]) - 30).abs() <= 15, "fg={fg:?}");
+        assert!((i32::from(fg[1]) - 60).abs() <= 15, "fg={fg:?}");
+        assert!((i32::from(fg[2]) - 210).abs() <= 15, "fg={fg:?}");
+
+        // Also test load_from_path with a unique temporary .jpg file and clean up.
+        let mut tmp_path = std::env::temp_dir();
+        tmp_path.push(format!("sniprs_test_jpeg_{}.jpg", std::process::id()));
+        img.save_to_path(&tmp_path).unwrap();
+        let loaded = ImageBuf::load_from_path(&tmp_path).unwrap();
+        let _ = fs::remove_file(&tmp_path);
+        assert_eq!((loaded.width, loaded.height), (24, 16));
     }
 }

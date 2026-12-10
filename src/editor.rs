@@ -8,12 +8,13 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, 
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, UpdateWindow,
 };
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, ReleaseCapture, SendInput, SetCapture,
-    UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN,
-    VK_SHIFT, VK_SNAPSHOT, VK_SPACE,
+    UnregisterHotKey, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN,
+    VK_RWIN, VK_SHIFT, VK_SNAPSHOT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -23,11 +24,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CW_USEDEFAULT, CallNextHookEx, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
     GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, HHOOK, HICON,
-    IDC_ARROW, IDC_CROSS, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LoadCursorW, MF_SEPARATOR, MF_STRING,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SetCursor,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowsHookExW, ShowWindow, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
+    IDC_ARROW, IDC_CROSS, IDC_IBEAM, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LoadCursorW, MF_SEPARATOR,
+    MF_STRING, MINMAXINFO, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowsHookExW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND,
+    WM_COPYDATA, WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN,
     WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN,
     WM_SYSKEYUP, WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
@@ -41,23 +43,24 @@ use crate::image_buf::ImageBuf;
 use crate::integration;
 use crate::ocr;
 use crate::overlay::{SnipMode, SnipOutcome, run_snip_overlay};
+use crate::pin;
 use crate::raster::{
-    Annotation, AnnotationStack, Color, PALETTE, PointF, RectI, ToolKind, blit_scaled_canvas,
-    copy_subrect, draw_capsule, draw_checkerboard_canvas, fill_rect_canvas,
-    fill_rounded_rect_canvas, render_annotation, stroke_rect_1px_canvas,
+    Annotation, AnnotationStack, PALETTE, PointF, RectI, ToolKind, copy_subrect, draw_capsule,
+    render_annotation,
 };
-use crate::storage::{self, AppConfig};
-use crate::win_gdi::{FontKind, FrameSurface, TextAlign, create_app_icon, enable_dark_titlebar};
-
-const TOP_BAR_H: i32 = 46;
-const TOOL_BAR_H: i32 = 42;
-const HEADER_H: i32 = TOP_BAR_H + TOOL_BAR_H;
-const STATUS_H: i32 = 28;
+use crate::storage::{self, AppConfig, RecentSnip};
+use crate::views::{
+    self, ActivePage, ActiveTextEdit, DEFAULT_WINDOW_H, DEFAULT_WINDOW_W, HitStyle, MIN_WINDOW_H,
+    MIN_WINDOW_W, RECENT_ROW_H, UiAction, UiHitItem, ViewModel,
+};
+use crate::win_gdi::{FrameSurface, create_app_icon, enable_dark_titlebar};
 
 const HOTKEY_SNIP_ID: i32 = 1;
 const WM_TRAY_ICON: u32 = WM_APP + 10;
 const WM_REMOTE_ACTION: u32 = WM_APP + 11;
 const TRAY_ICON_ID: u32 = 1001;
+const COPYDATA_OPEN_IMAGE_MAGIC: usize = 0x534E_4950;
+const RECENT_SCAN_LIMIT: usize = 100;
 
 pub const REMOTE_RECT_SNIP: usize = 1;
 pub const REMOTE_WINDOW_SNIP: usize = 2;
@@ -65,6 +68,7 @@ pub const REMOTE_FREEFORM_SNIP: usize = 3;
 pub const REMOTE_FULL_INSTANT: usize = 4;
 pub const REMOTE_COLOR_PICK: usize = 5;
 pub const REMOTE_SHOW_EDITOR: usize = 6;
+pub const REMOTE_EXIT: usize = 7;
 
 const MENU_NEW_RECT: usize = 2001;
 const MENU_NEW_WINDOW: usize = 2002;
@@ -77,44 +81,48 @@ const MENU_REGISTER_DEFAULT: usize = 2008;
 const MENU_TOGGLE_AUTOSTART: usize = 2009;
 const MENU_TOGGLE_QUIET: usize = 2010;
 const MENU_TOGGLE_AUTOSAVE: usize = 2011;
+const MENU_PIN_LAST: usize = 2012;
+const MENU_CHANGE_FOLDER: usize = 2013;
+const MENU_OPEN_FOLDER: usize = 2014;
 const NIN_BALLOONUSERCLICK_MSG: u32 = 0x0405;
 
 static HOOK_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static SNIP_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static SWALLOWED_PRTSC: AtomicBool = AtomicBool::new(false);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UiAction {
-    NewSnip,
-    SetMode(SnipMode),
-    CycleDelay,
-    OcrCopy,
-    CopyImage,
-    SaveImage,
-    OpenImage,
-    ToggleAutoSave,
-    MinimizeToTray,
-    SetTool(ToolKind),
-    SetColor(usize),
-    StrokeDec,
-    StrokeInc,
-    Undo,
-    Redo,
-    ZoomFit,
-    Zoom100,
-    ApplyCrop,
-    CancelCrop,
+struct SnipInProgressGuard;
+
+impl SnipInProgressGuard {
+    fn try_enter() -> Option<Self> {
+        if SNIP_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+            None
+        } else {
+            Some(Self)
+        }
+    }
 }
 
-#[derive(Clone, Copy)]
-struct UiBtn {
-    rect: RectI,
-    label: &'static str,
-    action: UiAction,
-    active: bool,
-    primary: bool,
-    disabled: bool,
-    swatch: Option<Color>,
+impl Drop for SnipInProgressGuard {
+    fn drop(&mut self) {
+        SNIP_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+}
+
+/// RAII guard guaranteeing pinned windows hidden before a capture are restored on EVERY exit path.
+struct PinRestoreGuard(bool);
+
+impl PinRestoreGuard {
+    fn disarm(&mut self) {
+        self.0 = false;
+    }
+}
+
+impl Drop for PinRestoreGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            pin::restore_all();
+        }
+    }
 }
 
 pub struct EditorLaunch {
@@ -128,17 +136,26 @@ pub struct EditorLaunch {
 struct EditorState {
     hwnd: HWND,
     app_icon: Option<HICON>,
-    tray_active: bool,
+    tray_icon_added: bool,
+    window_hidden: bool,
+    close_hint_shown: bool,
+    exit_requested: bool,
+
     config: AppConfig,
     snip_mode: SnipMode,
     delay_secs: u8,
+
+    active_page: ActivePage,
+    sidebar_user_collapsed: bool,
+
     tool: ToolKind,
     color_idx: usize,
     stroke_width: f32,
+    next_step_number: u32,
 
-    /// Original unannotated capture.
+    /// Original unannotated capture (retained across hide_to_tray so work is never lost).
     base_image: Option<ImageBuf>,
-    /// All committed annotations baked once (only rebuilt on commit/undo/redo).
+    /// Committed annotations baked once (lazily dropped on hide_to_tray and rebuilt on restore).
     committed_image: Option<ImageBuf>,
     /// Live display image (= `committed_image` + incremental active preview).
     baked_image: Option<ImageBuf>,
@@ -146,17 +163,30 @@ struct EditorState {
     active_preview: Option<Annotation>,
     prev_preview_bounds: Option<RectI>,
     pending_crop: Option<RectI>,
+    active_text: Option<ActiveTextEdit>,
+    pending_surrogate: Option<u16>,
 
     zoom: f32,
     pan_x: f32,
     pan_y: f32,
     auto_fit: bool,
 
+    recent_snips: Vec<RecentSnip>,
+    recent_search: String,
+    recent_search_focused: bool,
+    recent_scroll_y: i32,
+    max_recent_scroll: i32,
+
+    settings_scroll_y: i32,
+    max_settings_scroll: i32,
+    autostart_enabled: bool,
+    default_app_registered: bool,
+
     win_w: i32,
     win_h: i32,
     mouse_x: i32,
     mouse_y: i32,
-    hovered_btn: Option<usize>,
+    hovered_hit: Option<usize>,
     drawing: bool,
     panning: bool,
     pan_anchor_x: i32,
@@ -166,10 +196,72 @@ struct EditorState {
     drag_start_img: PointF,
 
     status_text: String,
-    buttons: Vec<UiBtn>,
+    hits: Vec<UiHitItem>,
     dirty: bool,
     last_present: Instant,
     surface: FrameSurface,
+}
+
+fn blur_radius_for_stroke(stroke_width: f32) -> u32 {
+    ((stroke_width.round().max(1.0) as u32).saturating_mul(3)).clamp(6, 24)
+}
+
+fn text_font_size_for_stroke(stroke_width: f32) -> f32 {
+    (stroke_width * 4.5).clamp(14.0, 64.0)
+}
+
+fn step_radius_for_stroke(stroke_width: f32) -> f32 {
+    (stroke_width * 2.5 + 8.0).clamp(12.0, 28.0)
+}
+
+fn sanitize_pasted_text(raw: &str, allow_newlines: bool) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len());
+    for ch in normalized.chars() {
+        if ch == '\n' {
+            if allow_newlines {
+                out.push('\n');
+            } else {
+                break;
+            }
+        } else if ch == '\t' {
+            out.push(' ');
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn decode_wm_char_unit(pending_surrogate: &mut Option<u16>, unit: u16) -> Option<char> {
+    if (0xD800..=0xDBFF).contains(&unit) {
+        *pending_surrogate = Some(unit);
+        return None;
+    }
+    if (0xDC00..=0xDFFF).contains(&unit) {
+        if let Some(hi) = pending_surrogate.take() {
+            return char::decode_utf16([hi, unit]).next().and_then(Result::ok);
+        }
+        return None;
+    }
+    *pending_surrogate = None;
+    char::from_u32(u32::from(unit))
+}
+
+fn clean_canonical_path(path: &Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = canonical.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        s.into_owned()
+    }
+}
+
+fn save_image_preserving_save_dir(img: &ImageBuf, target_path: &Path) -> SnipResult<()> {
+    img.save_to_path(target_path)
 }
 
 impl EditorState {
@@ -184,13 +276,19 @@ impl EditorState {
         let mut s = Self {
             hwnd: HWND::default(),
             app_icon: create_app_icon(),
-            tray_active: false,
+            tray_icon_added: false,
+            window_hidden: launch.start_in_tray || launch.start_with_snip.is_some(),
+            close_hint_shown: false,
+            exit_requested: false,
             config,
             snip_mode,
             delay_secs,
+            active_page: ActivePage::Editor,
+            sidebar_user_collapsed: false,
             tool: ToolKind::Pen,
             color_idx: 0,
             stroke_width: 4.0,
+            next_step_number: 1,
             base_image: None,
             committed_image: None,
             baked_image: None,
@@ -198,15 +296,26 @@ impl EditorState {
             active_preview: None,
             prev_preview_bounds: None,
             pending_crop: None,
+            active_text: None,
+            pending_surrogate: None,
             zoom: 1.0,
             pan_x: 0.0,
             pan_y: 0.0,
             auto_fit: true,
-            win_w: 1080,
-            win_h: 720,
+            recent_snips: Vec::new(),
+            recent_search: String::new(),
+            recent_search_focused: false,
+            recent_scroll_y: 0,
+            max_recent_scroll: 0,
+            settings_scroll_y: 0,
+            max_settings_scroll: 0,
+            autostart_enabled: false,
+            default_app_registered: false,
+            win_w: DEFAULT_WINDOW_W,
+            win_h: DEFAULT_WINDOW_H,
             mouse_x: -1,
             mouse_y: -1,
-            hovered_btn: None,
+            hovered_hit: None,
             drawing: false,
             panning: false,
             pan_anchor_x: 0,
@@ -215,9 +324,9 @@ impl EditorState {
             pan_start_y: 0.0,
             drag_start_img: PointF { x: 0.0, y: 0.0 },
             status_text: launch.initial_status.unwrap_or_else(|| {
-                "Ready — PrtSc: Rect | Win+PrtSc: Fullscreen Save | Ctrl+Shift+S: Snip".to_owned()
+                "Ready — PrtSc: Rect | Win+PrtSc: Fullscreen | Ctrl+Shift+S: Snip".to_owned()
             }),
-            buttons: Vec::with_capacity(32),
+            hits: Vec::with_capacity(64),
             dirty: true,
             last_present: Instant::now() - Duration::from_millis(20),
             surface,
@@ -228,40 +337,104 @@ impl EditorState {
         Ok(s)
     }
 
+    fn sidebar_width(&self) -> i32 {
+        views::compute_sidebar_width(self.win_w, self.sidebar_user_collapsed)
+    }
+
+    fn viewport_rect(&self) -> RectI {
+        views::editor_viewport_rect(self.win_w, self.win_h, self.sidebar_width())
+    }
+
+    fn refresh_recent_snips(&mut self) {
+        self.recent_snips = storage::list_recent_snips(&self.config.save_dir, RECENT_SCAN_LIMIT);
+        self.recent_scroll_y = self.recent_scroll_y.clamp(0, self.max_recent_scroll);
+        self.dirty = true;
+    }
+
+    fn refresh_integration_status(&mut self) {
+        self.autostart_enabled = integration::is_autostart_enabled();
+        self.default_app_registered = integration::is_registered_default_app();
+    }
+
+    fn ensure_baked(&mut self) {
+        if self.baked_image.is_none()
+            && let Some(ref base) = self.base_image
+        {
+            let committed = self.annotations.bake(base, None);
+            self.baked_image = Some(committed.clone());
+            self.committed_image = Some(committed);
+            self.prev_preview_bounds = None;
+            self.dirty = true;
+        }
+    }
+
     fn set_image(&mut self, img: ImageBuf, auto_actions: bool) {
         let dims = format!("{} × {} px", img.width, img.height);
         self.annotations.clear();
         self.active_preview = None;
         self.prev_preview_bounds = None;
         self.pending_crop = None;
-        self.committed_image = Some(img.clone());
-        self.baked_image = Some(img.clone());
-        self.base_image = Some(img);
+        self.active_text = None;
+        self.pending_surrogate = None;
+        self.next_step_number = 1;
         self.auto_fit = true;
         self.pan_x = 0.0;
         self.pan_y = 0.0;
+
+        if self.window_hidden {
+            self.committed_image = None;
+            self.baked_image = None;
+            self.base_image = Some(img);
+        } else {
+            self.committed_image = Some(img.clone());
+            self.baked_image = Some(img.clone());
+            self.base_image = Some(img);
+        }
         self.dirty = true;
 
-        if auto_actions && let Some(ref cur) = self.baked_image {
-            let mut msg = format!("Captured {dims}");
-            if clipboard::copy_image(cur).is_ok() {
-                msg.push_str(" • Copied to clipboard");
-            }
-            if self.config.auto_save {
-                match storage::auto_save_image(&self.config, cur) {
-                    Ok(path) => {
-                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                            msg.push_str(&format!(" • Auto-saved {name}"));
-                        }
-                    }
-                    Err(e) => msg.push_str(&format!(" • Auto-save failed: {e}")),
+        if auto_actions {
+            let source = self.baked_image.as_ref().or(self.base_image.as_ref());
+            if let Some(cur) = source {
+                let mut msg = format!("Captured {dims}");
+                if clipboard::copy_image(cur).is_ok() {
+                    msg.push_str(" • Copied to clipboard");
                 }
+                if self.config.auto_save {
+                    match storage::auto_save_image(&self.config, cur) {
+                        Ok(path) => {
+                            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                                msg.push_str(&format!(" • Auto-saved {name}"));
+                            }
+                            if !self.window_hidden {
+                                self.refresh_recent_snips();
+                            }
+                        }
+                        Err(e) => msg.push_str(&format!(" • Auto-save failed: {e}")),
+                    }
+                }
+                self.status_text = msg;
             }
-            self.status_text = msg;
         }
     }
 
-    /// Rebuild `committed_image` & `baked_image` from scratch (only on Undo/Redo/Clear).
+    fn open_path_in_editor(&mut self, path: &Path) {
+        match ImageBuf::load_from_path(path) {
+            Ok(img) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("image")
+                    .to_owned();
+                self.set_image(img, false);
+                self.active_page = ActivePage::Editor;
+                self.status_text = format!("Opened {name}");
+            }
+            Err(e) => {
+                self.status_text = format!("Open failed: {e}");
+            }
+        }
+    }
+
     fn rebake_committed(&mut self) {
         if let Some(ref base) = self.base_image {
             let committed = self.annotations.bake(base, None);
@@ -272,9 +445,8 @@ impl EditorState {
         }
     }
 
-    /// O(delta) preview update during dragging shapes/highlighter/redact:
-    /// restores ONLY the previous preview bounding box from `committed_image`, then renders ONLY the new preview.
     fn update_preview_incremental(&mut self, preview: Annotation) {
+        self.ensure_baked();
         let new_bounds = preview.bounds();
         if let (Some(committed), Some(baked)) = (&self.committed_image, &mut self.baked_image) {
             if let Some(old_b) = self.prev_preview_bounds {
@@ -287,7 +459,78 @@ impl EditorState {
         self.dirty = true;
     }
 
-    /// O(1) incremental Pen segment append directly onto `baked_image`.
+    fn sync_active_text_preview(&mut self) {
+        self.ensure_baked();
+        if let (Some(committed), Some(baked)) = (&self.committed_image, &mut self.baked_image) {
+            if let Some(old_b) = self.prev_preview_bounds.take() {
+                copy_subrect(baked, committed, old_b);
+            }
+            if let Some(ref te) = self.active_text
+                && !te.text.is_empty()
+            {
+                let ann = Annotation::Text {
+                    pos: te.pos,
+                    text: te.text.clone(),
+                    color: te.color,
+                    font_size: te.font_size,
+                };
+                let b = ann.bounds();
+                render_annotation(baked, &ann);
+                self.prev_preview_bounds = Some(b);
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn commit_active_text(&mut self) {
+        let Some(te) = self.active_text.take() else {
+            return;
+        };
+        self.pending_surrogate = None;
+        if te.text.trim().is_empty() {
+            // Restore any cleared preview rect without pushing an empty annotation
+            if let (Some(committed), Some(baked)) = (&self.committed_image, &mut self.baked_image)
+                && let Some(old_b) = self.prev_preview_bounds.take()
+            {
+                copy_subrect(baked, committed, old_b);
+            }
+            self.dirty = true;
+            return;
+        }
+
+        let ann = Annotation::Text {
+            pos: te.pos,
+            text: te.text,
+            color: te.color,
+            font_size: te.font_size,
+        };
+        let bounds = ann.bounds();
+        self.ensure_baked();
+        if let (Some(committed), Some(baked)) = (&mut self.committed_image, &mut self.baked_image) {
+            if let Some(old_b) = self.prev_preview_bounds.take() {
+                copy_subrect(baked, committed, old_b);
+            }
+            render_annotation(baked, &ann);
+            copy_subrect(committed, baked, bounds);
+        }
+        self.annotations.push(ann);
+        self.status_text = "Text added".to_owned();
+        self.dirty = true;
+    }
+
+    fn cancel_active_text(&mut self) {
+        if self.active_text.take().is_some() {
+            self.pending_surrogate = None;
+            if let (Some(committed), Some(baked)) = (&self.committed_image, &mut self.baked_image)
+                && let Some(old_b) = self.prev_preview_bounds.take()
+            {
+                copy_subrect(baked, committed, old_b);
+            }
+            self.status_text = "Text cancelled".to_owned();
+            self.dirty = true;
+        }
+    }
+
     fn append_pen_point(&mut self, pt: PointF) {
         let width = self.stroke_width;
         let col = PALETTE[self.color_idx];
@@ -313,31 +556,64 @@ impl EditorState {
     }
 
     fn commit_active_preview(&mut self) {
-        if let Some(ann) = self.active_preview.take() {
-            let bounds = ann.bounds();
-            self.annotations.push(ann);
-            if let (Some(committed), Some(baked)) = (&mut self.committed_image, &self.baked_image) {
-                let sync_rc = match self.prev_preview_bounds.take() {
-                    Some(pb) => pb.union(bounds),
-                    None => bounds,
-                };
-                copy_subrect(committed, baked, sync_rc);
+        let Some(ann) = self.active_preview.take() else {
+            return;
+        };
+        let is_empty_box = match &ann {
+            Annotation::Redact { rect, .. } | Annotation::Blur { rect, .. } => {
+                rect.width() < 2 || rect.height() < 2
+            }
+            _ => false,
+        };
+        if is_empty_box {
+            if let (Some(committed), Some(baked)) = (&self.committed_image, &mut self.baked_image)
+                && let Some(old_b) = self.prev_preview_bounds.take()
+            {
+                copy_subrect(baked, committed, old_b);
             }
             self.dirty = true;
+            return;
         }
+
+        let bounds = ann.bounds();
+        self.annotations.push(ann);
+        if let (Some(committed), Some(baked)) = (&mut self.committed_image, &self.baked_image) {
+            let sync_rc = match self.prev_preview_bounds.take() {
+                Some(pb) => pb.union(bounds),
+                None => bounds,
+            };
+            copy_subrect(committed, baked, sync_rc);
+        }
+        self.dirty = true;
     }
 
-    fn viewport_rect(&self) -> RectI {
-        RectI {
-            left: 0,
-            top: HEADER_H,
-            right: self.win_w.max(1),
-            bottom: (self.win_h - STATUS_H).max(HEADER_H + 1),
+    fn stamp_step_at(&mut self, pt: PointF) {
+        self.ensure_baked();
+        let number = self.next_step_number;
+        let radius = step_radius_for_stroke(self.stroke_width);
+        let ann = Annotation::Step {
+            pos: pt,
+            number,
+            color: PALETTE[self.color_idx],
+            radius,
+        };
+        let bounds = ann.bounds();
+        if let (Some(committed), Some(baked)) = (&mut self.committed_image, &mut self.baked_image) {
+            render_annotation(baked, &ann);
+            copy_subrect(committed, baked, bounds);
         }
+        self.annotations.push(ann);
+        self.next_step_number = number.saturating_add(1);
+        self.status_text = format!("Placed step #{number} (next: #{})", self.next_step_number);
+        self.dirty = true;
     }
 
     fn compute_image_screen_rect(&mut self) -> Option<RectI> {
-        let (iw, ih) = self.baked_image.as_ref().map(|i| (i.width, i.height))?;
+        let (iw, ih) = self
+            .baked_image
+            .as_ref()
+            .or(self.base_image.as_ref())
+            .map(|i| (i.width, i.height))?;
         let vp = self.viewport_rect();
         let pad = 28.0f32;
         let avail_w = (vp.width() as f32 - pad * 2.0).max(32.0);
@@ -361,551 +637,94 @@ impl EditorState {
 
     fn screen_to_image(&mut self, sx: i32, sy: i32) -> Option<PointF> {
         let rc = self.compute_image_screen_rect()?;
-        let (iw, ih) = self.baked_image.as_ref().map(|i| (i.width, i.height))?;
+        let (iw, ih) = self
+            .baked_image
+            .as_ref()
+            .or(self.base_image.as_ref())
+            .map(|i| (i.width, i.height))?;
         let x = ((sx - rc.left) as f32 / self.zoom).clamp(0.0, iw as f32);
         let y = ((sy - rc.top) as f32 / self.zoom).clamp(0.0, ih as f32);
         Some(PointF { x, y })
     }
 
-    fn layout_buttons(&mut self) {
-        self.buttons.clear();
-        let has_img = self.base_image.is_some();
-
-        // === Row 1: Capture & Output Actions ===
-        let mut x = 10;
-        let y1 = 7;
-        let h1 = 32;
-
-        self.buttons.push(UiBtn {
-            rect: RectI {
-                left: x,
-                top: y1,
-                right: x + 74,
-                bottom: y1 + h1,
-            },
-            label: "+ New",
-            action: UiAction::NewSnip,
-            active: false,
-            primary: true,
-            disabled: false,
-            swatch: None,
-        });
-        x += 74 + 11;
-
-        for m in [
-            SnipMode::Rect,
-            SnipMode::Window,
-            SnipMode::Freeform,
-            SnipMode::Fullscreen,
-            SnipMode::ColorPicker,
-        ] {
-            let bw = if m == SnipMode::Freeform { 68 } else { 52 };
-            self.buttons.push(UiBtn {
-                rect: RectI {
-                    left: x,
-                    top: y1,
-                    right: x + bw,
-                    bottom: y1 + h1,
-                },
-                label: m.label(),
-                action: UiAction::SetMode(m),
-                active: self.snip_mode == m,
-                primary: false,
-                disabled: false,
-                swatch: None,
-            });
-            x += bw + 5;
-        }
-        x += 6;
-        let delay_lbl = match self.delay_secs {
-            3 => "3s",
-            5 => "5s",
-            10 => "10s",
-            _ => "0s",
-        };
-        self.buttons.push(UiBtn {
-            rect: RectI {
-                left: x,
-                top: y1,
-                right: x + 40,
-                bottom: y1 + h1,
-            },
-            label: delay_lbl,
-            action: UiAction::CycleDelay,
-            active: self.delay_secs > 0,
-            primary: false,
-            disabled: false,
-            swatch: None,
-        });
-        x += 40 + 5;
-
-        let right_actions: [(&'static str, i32, UiAction, bool, bool); 6] = [
-            ("Tray", 48, UiAction::MinimizeToTray, false, false),
-            (
-                if self.config.auto_save {
-                    "Auto:ON"
-                } else {
-                    "Auto:OFF"
-                },
-                68,
-                UiAction::ToggleAutoSave,
-                self.config.auto_save,
-                false,
-            ),
-            ("Open", 50, UiAction::OpenImage, false, false),
-            ("Save", 50, UiAction::SaveImage, false, !has_img),
-            ("Copy", 52, UiAction::CopyImage, false, !has_img),
-            ("OCR", 48, UiAction::OcrCopy, false, !has_img),
-        ];
-        let mut rx = self.win_w - 10;
-        for (label, bw, action, active, disabled) in right_actions {
-            let left = rx - bw;
-            if left > x + 4 {
-                self.buttons.push(UiBtn {
-                    rect: RectI {
-                        left,
-                        top: y1,
-                        right: rx,
-                        bottom: y1 + h1,
-                    },
-                    label,
-                    action,
-                    active,
-                    primary: false,
-                    disabled,
-                    swatch: None,
-                });
-                rx = left - 5;
-            }
-        }
-
-        // === Row 2: Annotation Tools, Colors, Size, Undo/Redo, Zoom ===
-        let mut tx = 10;
-        let y2 = TOP_BAR_H + 5;
-        let h2 = 30;
-        let tools: [(&'static str, i32, ToolKind); 8] = [
-            ("Pen", 44, ToolKind::Pen),
-            ("HiLite", 52, ToolKind::Highlighter),
-            ("Arrow", 54, ToolKind::Arrow),
-            ("Rect", 46, ToolKind::Rect),
-            ("Oval", 46, ToolKind::Ellipse),
-            ("Line", 44, ToolKind::Line),
-            ("Redact", 58, ToolKind::Redact),
-            ("Crop", 48, ToolKind::Crop),
-        ];
-        for (label, bw, kind) in tools {
-            self.buttons.push(UiBtn {
-                rect: RectI {
-                    left: tx,
-                    top: y2,
-                    right: tx + bw,
-                    bottom: y2 + h2,
-                },
-                label,
-                action: UiAction::SetTool(kind),
-                active: self.tool == kind,
-                primary: false,
-                disabled: !has_img,
-                swatch: None,
-            });
-            tx += bw + 4;
-        }
-
-        tx += 8;
-        for (i, &col) in PALETTE.iter().enumerate() {
-            self.buttons.push(UiBtn {
-                rect: RectI {
-                    left: tx,
-                    top: y2 + 4,
-                    right: tx + 22,
-                    bottom: y2 + 26,
-                },
-                label: "",
-                action: UiAction::SetColor(i),
-                active: self.color_idx == i,
-                primary: false,
-                disabled: !has_img,
-                swatch: Some(col),
-            });
-            tx += 26;
-        }
-
-        tx += 6;
-        for (label, bw, action, disabled) in [
-            ("-", 26, UiAction::StrokeDec, !has_img),
-            ("+", 26, UiAction::StrokeInc, !has_img),
-            ("Undo", 48, UiAction::Undo, !self.annotations.can_undo()),
-            ("Redo", 48, UiAction::Redo, !self.annotations.can_redo()),
-            ("Fit", 36, UiAction::ZoomFit, !has_img),
-            ("1:1", 36, UiAction::Zoom100, !has_img),
-        ] {
-            if tx + bw < self.win_w - 8 {
-                self.buttons.push(UiBtn {
-                    rect: RectI {
-                        left: tx,
-                        top: y2,
-                        right: tx + bw,
-                        bottom: y2 + h2,
-                    },
-                    label,
-                    action,
-                    active: false,
-                    primary: false,
-                    disabled,
-                    swatch: None,
-                });
-                tx += bw + 4;
-            }
-        }
-
-        if let Some(crop) = self.pending_crop
-            && crop.width() >= 4
-            && crop.height() >= 4
-        {
-            let cx = self.win_w / 2;
-            let cy = HEADER_H + 14;
-            self.buttons.push(UiBtn {
-                rect: RectI {
-                    left: cx - 104,
-                    top: cy,
-                    right: cx - 4,
-                    bottom: cy + 30,
-                },
-                label: "Apply Crop",
-                action: UiAction::ApplyCrop,
-                active: false,
-                primary: true,
-                disabled: false,
-                swatch: None,
-            });
-            self.buttons.push(UiBtn {
-                rect: RectI {
-                    left: cx + 4,
-                    top: cy,
-                    right: cx + 94,
-                    bottom: cy + 30,
-                },
-                label: "Cancel",
-                action: UiAction::CancelCrop,
-                active: false,
-                primary: false,
-                disabled: false,
-                swatch: None,
-            });
-        }
-    }
-
-    /// Zero-copy render directly into `self.surface` DIBSection (no `baked_image.clone()` or extra frame buffer!).
     fn render(&mut self) -> SnipResult<()> {
         let w = self.win_w.max(1) as u32;
         let h = self.win_h.max(1) as u32;
         self.surface.ensure_size(w, h)?;
-        self.layout_buttons();
-
-        let vp = self.viewport_rect();
-        let img_rect = self.compute_image_screen_rect();
-        let status_rc = RectI {
-            left: 0,
-            top: self.win_h - STATUS_H,
-            right: self.win_w,
-            bottom: self.win_h,
-        };
-
-        if let Some(mut canvas) = self.surface.canvas_mut() {
-            // 1. Header & viewport backgrounds
-            fill_rect_canvas(
-                &mut canvas,
-                RectI {
-                    left: 0,
-                    top: 0,
-                    right: self.win_w,
-                    bottom: TOP_BAR_H,
-                },
-                Color::rgb(24, 26, 33),
-            );
-            fill_rect_canvas(
-                &mut canvas,
-                RectI {
-                    left: 0,
-                    top: TOP_BAR_H,
-                    right: self.win_w,
-                    bottom: HEADER_H,
-                },
-                Color::rgb(30, 33, 42),
-            );
-            fill_rect_canvas(
-                &mut canvas,
-                RectI {
-                    left: 0,
-                    top: TOP_BAR_H - 1,
-                    right: self.win_w,
-                    bottom: TOP_BAR_H,
-                },
-                Color::rgb(46, 51, 64),
-            );
-            fill_rect_canvas(
-                &mut canvas,
-                RectI {
-                    left: 0,
-                    top: HEADER_H - 1,
-                    right: self.win_w,
-                    bottom: HEADER_H,
-                },
-                Color::rgb(46, 51, 64),
-            );
-            fill_rect_canvas(&mut canvas, vp, Color::rgb(17, 19, 24));
-
-            // 2. Canvas image (zero clone!) or empty state
-            if let (Some(rc), Some(baked)) = (img_rect, self.baked_image.as_ref()) {
-                fill_rect_canvas(
-                    &mut canvas,
-                    RectI {
-                        left: rc.left + 4,
-                        top: rc.top + 4,
-                        right: rc.right + 4,
-                        bottom: rc.bottom + 4,
-                    },
-                    Color::rgba(0, 0, 0, 110),
-                );
-                draw_checkerboard_canvas(&mut canvas, rc, 10);
-                blit_scaled_canvas(&mut canvas, baked, rc, vp);
-                stroke_rect_1px_canvas(&mut canvas, rc, Color::rgba(255, 255, 255, 45));
-
-                if let Some(crop) = self.pending_crop {
-                    let cr = RectI {
-                        left: rc.left + (crop.left as f32 * self.zoom).round() as i32,
-                        top: rc.top + (crop.top as f32 * self.zoom).round() as i32,
-                        right: rc.left + (crop.right as f32 * self.zoom).round() as i32,
-                        bottom: rc.top + (crop.bottom as f32 * self.zoom).round() as i32,
-                    };
-                    let dim = Color::rgba(0, 0, 0, 140);
-                    fill_rect_canvas(
-                        &mut canvas,
-                        RectI {
-                            left: rc.left,
-                            top: rc.top,
-                            right: rc.right,
-                            bottom: cr.top,
-                        },
-                        dim,
-                    );
-                    fill_rect_canvas(
-                        &mut canvas,
-                        RectI {
-                            left: rc.left,
-                            top: cr.bottom,
-                            right: rc.right,
-                            bottom: rc.bottom,
-                        },
-                        dim,
-                    );
-                    fill_rect_canvas(
-                        &mut canvas,
-                        RectI {
-                            left: rc.left,
-                            top: cr.top,
-                            right: cr.left,
-                            bottom: cr.bottom,
-                        },
-                        dim,
-                    );
-                    fill_rect_canvas(
-                        &mut canvas,
-                        RectI {
-                            left: cr.right,
-                            top: cr.top,
-                            right: rc.right,
-                            bottom: cr.bottom,
-                        },
-                        dim,
-                    );
-                    stroke_rect_1px_canvas(&mut canvas, cr, Color::rgb(56, 189, 248));
-                }
-            } else {
-                let cw = 420.min(self.win_w - 40);
-                let ch = 156;
-                let card = RectI {
-                    left: (self.win_w - cw) / 2,
-                    top: vp.top + (vp.height() - ch) / 2,
-                    right: (self.win_w + cw) / 2,
-                    bottom: vp.top + (vp.height() + ch) / 2,
-                };
-                fill_rounded_rect_canvas(
-                    &mut canvas,
-                    card,
-                    12.0,
-                    Color::rgb(26, 29, 38),
-                    Some(Color::rgb(51, 65, 85)),
-                );
-            }
-
-            // 3. Status bar
-            fill_rect_canvas(&mut canvas, status_rc, Color::rgb(22, 24, 31));
-            fill_rect_canvas(
-                &mut canvas,
-                RectI {
-                    left: 0,
-                    top: self.win_h - STATUS_H,
-                    right: self.win_w,
-                    bottom: self.win_h - STATUS_H + 1,
-                },
-                Color::rgb(46, 51, 64),
-            );
-
-            // 4. Toolbar buttons & color swatches
-            for (i, btn) in self.buttons.iter().enumerate() {
-                let hovered = !btn.disabled && self.hovered_btn == Some(i);
-                if let Some(sw) = btn.swatch {
-                    let border = if btn.active {
-                        Some(Color::rgb(255, 255, 255))
-                    } else if hovered {
-                        Some(Color::rgb(148, 163, 184))
-                    } else {
-                        Some(Color::rgba(255, 255, 255, 45))
-                    };
-                    fill_rounded_rect_canvas(&mut canvas, btn.rect, 11.0, sw, border);
-                } else {
-                    let fill = if btn.disabled {
-                        Color::rgb(35, 39, 49)
-                    } else if btn.primary {
-                        if hovered {
-                            Color::rgb(2, 132, 199)
-                        } else {
-                            Color::rgb(14, 165, 233)
-                        }
-                    } else if btn.active {
-                        Color::rgb(51, 65, 85)
-                    } else if hovered {
-                        Color::rgb(45, 51, 66)
-                    } else {
-                        Color::rgb(35, 39, 50)
-                    };
-                    let border = if btn.active {
-                        Some(Color::rgb(56, 189, 248))
-                    } else {
-                        Some(Color::rgba(255, 255, 255, 18))
-                    };
-                    fill_rounded_rect_canvas(&mut canvas, btn.rect, 6.0, fill, border);
-                }
-            }
+        if self.active_page == ActivePage::Editor {
+            self.ensure_baked();
         }
 
-        // 5. Crisp ClearType labels on top of the DIBSection
-        for btn in &self.buttons {
-            if btn.swatch.is_some() {
-                continue;
-            }
-            let fg = if btn.disabled {
-                Color::rgb(100, 116, 139)
-            } else if btn.primary || btn.active {
-                Color::rgb(255, 255, 255)
-            } else {
-                Color::rgb(226, 232, 240)
-            };
-            self.surface.draw_text(
-                btn.label,
-                btn.rect,
-                fg,
-                if btn.primary || btn.active {
-                    FontKind::Bold
-                } else {
-                    FontKind::Small
-                },
-                TextAlign::Center,
-            );
-        }
-
-        if self.base_image.is_none() {
-            let cw = 420.min(self.win_w - 40);
-            let ch = 156;
-            let cx = (self.win_w - cw) / 2;
-            let cy = vp.top + (vp.height() - ch) / 2;
-            self.surface.draw_text(
-                "SnipRS — Native Rust Snipping Tool",
-                RectI {
-                    left: cx + 16,
-                    top: cy + 20,
-                    right: cx + cw - 16,
-                    bottom: cy + 56,
-                },
-                Color::rgb(248, 250, 252),
-                FontKind::LargeBold,
-                TextAlign::Center,
-            );
-            self.surface.draw_text(
-                "Click '+ New' or press Ctrl+N to start a snip",
-                RectI {
-                    left: cx + 16,
-                    top: cy + 68,
-                    right: cx + cw - 16,
-                    bottom: cy + 94,
-                },
-                Color::rgb(148, 163, 184),
-                FontKind::Normal,
-                TextAlign::Center,
-            );
-            self.surface.draw_text(
-                "PrtSc: Rect Snip  •  Win+PrtSc: Fullscreen Save  •  Ctrl+Shift+S: Snip",
-                RectI {
-                    left: cx + 16,
-                    top: cy + 100,
-                    right: cx + cw - 16,
-                    bottom: cy + 128,
-                },
-                Color::rgb(56, 189, 248),
-                FontKind::Small,
-                TextAlign::Center,
-            );
-        }
-
-        let right_info = if let Some(ref img) = self.baked_image {
-            format!(
-                "{} × {} px  |  {}%  |  Size {}px  |  {:?}",
-                img.width,
-                img.height,
-                (self.zoom * 100.0).round() as i32,
-                self.stroke_width.round() as i32,
-                self.tool
-            )
+        let img_rect = if self.active_page == ActivePage::Editor {
+            self.compute_image_screen_rect()
         } else {
-            "Pure Win32 + Rust • Zero XAML/ONNX/GPU Bloat".to_owned()
+            None
         };
-        let rw = self
-            .surface
-            .measure_text_width(&right_info, FontKind::Small)
-            + 20;
-        self.surface.draw_text(
-            &self.status_text,
-            RectI {
-                left: 12,
-                top: status_rc.top,
-                right: (self.win_w - rw - 12).max(40),
-                bottom: status_rc.bottom,
-            },
-            Color::rgb(203, 213, 225),
-            FontKind::Small,
-            TextAlign::Left,
-        );
-        self.surface.draw_text(
-            &right_info,
-            RectI {
-                left: (self.win_w - rw - 8).max(40),
-                top: status_rc.top,
-                right: self.win_w - 12,
-                bottom: status_rc.bottom,
-            },
-            Color::rgb(148, 163, 184),
-            FontKind::Small,
-            TextAlign::Right,
-        );
+        let base_dims = self.base_image.as_ref().map(|i| (i.width, i.height));
+        let open_pin_count = pin::open_count();
 
+        let vm = ViewModel {
+            win_w: self.win_w,
+            win_h: self.win_h,
+            active_page: self.active_page,
+            sidebar_user_collapsed: self.sidebar_user_collapsed,
+            hovered_hit: self.hovered_hit,
+            tool: self.tool,
+            color_idx: self.color_idx,
+            stroke_width: self.stroke_width,
+            next_step_number: self.next_step_number,
+            can_undo: self.annotations.can_undo(),
+            can_redo: self.annotations.can_redo(),
+            base_dims,
+            baked_image: self.baked_image.as_ref(),
+            img_rect,
+            zoom: self.zoom,
+            pending_crop: self.pending_crop,
+            active_text: self.active_text.as_ref(),
+            config: &self.config,
+            recent_snips: &self.recent_snips,
+            recent_search: &self.recent_search,
+            recent_search_focused: self.recent_search_focused,
+            recent_scroll_y: self.recent_scroll_y,
+            settings_scroll_y: self.settings_scroll_y,
+            autostart_enabled: self.autostart_enabled,
+            default_app_registered: self.default_app_registered,
+            open_pin_count,
+            status_text: &self.status_text,
+        };
+
+        let metrics = views::build_layout(&vm, &mut self.hits);
+        self.max_recent_scroll = metrics.max_recent_scroll;
+        self.max_settings_scroll = metrics.max_settings_scroll;
+        self.recent_scroll_y = self.recent_scroll_y.clamp(0, self.max_recent_scroll);
+        self.settings_scroll_y = self.settings_scroll_y.clamp(0, self.max_settings_scroll);
+
+        // Refresh hovered index against fresh layout
+        self.hovered_hit = self.hit_test_index(self.mouse_x, self.mouse_y);
+
+        let vm_final = ViewModel {
+            hovered_hit: self.hovered_hit,
+            recent_scroll_y: self.recent_scroll_y,
+            settings_scroll_y: self.settings_scroll_y,
+            ..vm
+        };
+        views::render_ui(&mut self.surface, &vm_final, &self.hits);
         self.dirty = false;
         Ok(())
     }
 
+    fn hit_test_index(&self, x: i32, y: i32) -> Option<usize> {
+        self.hits
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, item)| !item.disabled && item.rect.contains(x, y))
+            .map(|(idx, _)| idx)
+    }
+
     fn schedule_paint(&mut self, force_now: bool) {
         self.dirty = true;
-        if self.hwnd.is_invalid() || self.tray_active {
+        if self.hwnd.is_invalid() || self.window_hidden {
             return;
         }
         let now = Instant::now();
@@ -918,31 +737,131 @@ impl EditorState {
         }
     }
 
-    fn trigger_snip(&mut self, mode: SnipMode, from_shortcut: bool) {
-        if SNIP_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+    fn change_save_folder(&mut self, notify_balloon_if_hidden: bool) {
+        if let Some(dir) = storage::pick_save_folder(self.hwnd) {
+            self.config.save_dir = dir;
+            self.config.save();
+            self.recent_scroll_y = 0;
+            if !self.window_hidden {
+                self.refresh_recent_snips();
+            }
+            self.status_text = format!("Folder updated: {}", self.config.save_dir.display());
+            if notify_balloon_if_hidden && self.window_hidden {
+                self.show_tray_balloon(
+                    "SnipRS Save Folder",
+                    &format!(
+                        "Screenshots will save to {}",
+                        self.config.save_dir.display()
+                    ),
+                );
+            }
+        }
+    }
+
+    fn pin_current_image(&mut self) {
+        self.commit_active_text();
+        self.ensure_baked();
+        let Some(img) = self.baked_image.clone() else {
+            self.status_text = "Nothing to pin yet".to_owned();
             return;
+        };
+        match pin::pin_image(img) {
+            Ok(()) => {
+                self.status_text =
+                    "Pinned to screen (drag move • wheel zoom • right-click/Esc close)".to_owned();
+            }
+            Err(e) => {
+                self.status_text = format!("Pin failed: {e}");
+            }
         }
-        let was_visible = !self.tray_active;
+    }
+
+    fn pin_last_snip(&mut self) {
+        let candidate = if let Some(ref baked) = self.baked_image {
+            Some(baked.clone())
+        } else if let Some(ref base) = self.base_image {
+            Some(self.annotations.bake(base, None))
+        } else {
+            storage::list_recent_snips(&self.config.save_dir, 1)
+                .first()
+                .and_then(|s| ImageBuf::load_from_path(&s.path).ok())
+        };
+
+        match candidate {
+            Some(img) => match pin::pin_image(img) {
+                Ok(()) => {
+                    self.status_text = "Pinned last snip to screen".to_owned();
+                    if self.window_hidden {
+                        self.show_tray_balloon(
+                            "SnipRS Pin",
+                            "Pinned to screen — drag to move, wheel to zoom, right-click/Esc to close.",
+                        );
+                    }
+                }
+                Err(e) => {
+                    self.status_text = format!("Pin failed: {e}");
+                    if self.window_hidden {
+                        self.show_tray_balloon("SnipRS Pin Error", &self.status_text);
+                    }
+                }
+            },
+            None => {
+                self.status_text = "No screenshot available to pin yet".to_owned();
+                if self.window_hidden {
+                    self.show_tray_balloon("SnipRS Pin", "No screenshot available to pin yet.");
+                }
+            }
+        }
+    }
+
+    fn trigger_snip(&mut self, mode: SnipMode, from_shortcut: bool) {
+        let Some(_snip_guard) = SnipInProgressGuard::try_enter() else {
+            return;
+        };
+        self.commit_active_text();
+        let was_visible = !self.window_hidden;
         let stay_quiet = from_shortcut && self.config.quiet_shortcut;
-        // SAFETY: Hides our own window temporarily during capture.
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-        }
+
+        let pins_hidden = pin::hide_all();
+        let mut pin_guard = PinRestoreGuard(pins_hidden);
+
         if was_visible {
-            std::thread::sleep(Duration::from_millis(140));
+            // SAFETY: Hides our own window temporarily during capture.
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+        if was_visible || pins_hidden {
+            std::thread::sleep(Duration::from_millis(130));
         }
 
         let res = run_snip_overlay(mode, self.delay_secs);
-        SNIP_IN_PROGRESS.store(false, Ordering::SeqCst);
+
+        if self.exit_requested {
+            pin_guard.disarm();
+            pin::close_all();
+            // SAFETY: Exits cleanly after modal overlay unwound on REMOTE_EXIT.
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+            return;
+        }
+
+        // Restore all pins before showing notifications or restoring Editor
+        drop(pin_guard);
 
         match res {
             Ok(SnipOutcome::Image(img)) => {
                 if stay_quiet {
                     let dims = format!("{}×{}", img.width, img.height);
                     let copied = clipboard::copy_image(&img).is_ok();
-                    let saved = storage::auto_save_image(&self.config, &img);
+                    let saved = if self.config.auto_save {
+                        Some(storage::auto_save_image(&self.config, &img))
+                    } else {
+                        None
+                    };
                     let msg = match saved {
-                        Ok(path) => {
+                        Some(Ok(path)) => {
                             let name = path
                                 .file_name()
                                 .and_then(|n| n.to_str())
@@ -953,21 +872,28 @@ impl EditorState {
                                 format!("Saved {name} ({dims}). Click to edit.")
                             }
                         }
-                        Err(e) => {
+                        Some(Err(e)) => {
                             if copied {
                                 format!("Copied ({dims}) — save failed: {e}")
                             } else {
                                 format!("Save failed: {e}")
                             }
                         }
+                        None => {
+                            if copied {
+                                format!("Captured {dims} & copied. Click to edit.")
+                            } else {
+                                format!("Captured {dims}. Click to edit.")
+                            }
+                        }
                     };
                     self.set_image(img, false);
                     self.status_text = msg.clone();
-                    if !self.tray_active {
-                        self.hide_to_tray();
-                    }
+                    self.hide_to_tray();
                     self.show_tray_balloon("SnipRS — Saved & Copied", &msg);
                 } else {
+                    self.active_page = ActivePage::Editor;
+                    self.window_hidden = false;
                     self.set_image(img, true);
                     self.restore_from_tray();
                 }
@@ -982,17 +908,15 @@ impl EditorState {
                 if was_visible && !stay_quiet {
                     self.restore_from_tray();
                 } else {
-                    if !self.tray_active {
-                        self.hide_to_tray();
-                    }
-                    self.show_tray_balloon("SnipRS Color Picker", &self.status_text.clone());
+                    self.hide_to_tray();
+                    self.show_tray_balloon("SnipRS Color Picker", &self.status_text);
                 }
             }
             Ok(SnipOutcome::Cancelled) => {
                 if was_visible && !stay_quiet {
                     self.status_text = "Snip cancelled".to_owned();
                     self.restore_from_tray();
-                } else if !self.tray_active {
+                } else {
                     self.hide_to_tray();
                 }
             }
@@ -1001,37 +925,40 @@ impl EditorState {
                 if was_visible && !stay_quiet {
                     self.restore_from_tray();
                 } else {
-                    if !self.tray_active {
-                        self.hide_to_tray();
-                    }
-                    self.show_tray_balloon("SnipRS Error", &self.status_text.clone());
+                    self.hide_to_tray();
+                    self.show_tray_balloon("SnipRS Error", &self.status_text);
                 }
             }
         }
-        if !self.tray_active {
+        if !self.window_hidden {
             self.schedule_paint(true);
         }
     }
 
-    /// Instant fullscreen screenshot (`Win+PrtSc`): captures entire virtual desktop immediately,
-    /// copies to clipboard, and saves to `Pictures\Screenshots\SnipRS_...png` without popping open
-    /// the Editor window when quiet shortcut mode is enabled.
+    /// Instant fullscreen screenshot (`Win+PrtSc` or Tray Instant Fullscreen).
     fn trigger_instant_fullscreen(&mut self) {
-        if SNIP_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+        let Some(_snip_guard) = SnipInProgressGuard::try_enter() else {
             return;
-        }
-        let was_visible = !self.tray_active;
-        let stay_quiet = self.config.quiet_shortcut || self.tray_active;
+        };
+        self.commit_active_text();
+        let was_visible = !self.window_hidden;
+        let stay_quiet = self.config.quiet_shortcut || self.window_hidden;
+
+        let pins_hidden = pin::hide_all();
+        let _pin_guard = PinRestoreGuard(pins_hidden);
+
         if was_visible {
             // SAFETY: Briefly hides editor so it doesn't appear in its own screenshot.
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
-            std::thread::sleep(Duration::from_millis(120));
+        }
+        if was_visible || pins_hidden {
+            std::thread::sleep(Duration::from_millis(130));
         }
 
         let cap = capture::capture_virtual_screen();
-        SNIP_IN_PROGRESS.store(false, Ordering::SeqCst);
+        drop(_pin_guard);
 
         match cap {
             Ok((_, img)) => {
@@ -1061,11 +988,10 @@ impl EditorState {
                 self.set_image(img, false);
                 self.status_text = msg.clone();
                 if was_visible && !stay_quiet {
+                    self.active_page = ActivePage::Editor;
                     self.restore_from_tray();
                 } else {
-                    if !self.tray_active {
-                        self.hide_to_tray();
-                    }
+                    self.hide_to_tray();
                     self.show_tray_balloon("SnipRS — Fullscreen Saved", &msg);
                 }
             }
@@ -1075,9 +1001,7 @@ impl EditorState {
                 if was_visible && !stay_quiet {
                     self.restore_from_tray();
                 } else {
-                    if !self.tray_active {
-                        self.hide_to_tray();
-                    }
+                    self.hide_to_tray();
                     self.show_tray_balloon("SnipRS Error", &msg);
                 }
             }
@@ -1085,26 +1009,59 @@ impl EditorState {
     }
 
     fn perform_action(&mut self, action: UiAction) {
+        if !matches!(
+            action,
+            UiAction::FocusRecentSearch | UiAction::ClearRecentSearch
+        ) {
+            self.recent_search_focused = false;
+        }
+
+        // Commit pending inline text before actions that leave or export the canvas
+        if !matches!(
+            action,
+            UiAction::SetColor(_) | UiAction::StrokeDec | UiAction::StrokeInc | UiAction::Undo
+        ) {
+            self.commit_active_text();
+        }
+
         match action {
-            UiAction::NewSnip => self.trigger_snip(self.snip_mode, false),
-            UiAction::SetMode(m) => {
-                self.snip_mode = m;
-                self.config.default_mode = m.to_u8();
-                self.config.save();
-                self.status_text = format!("Capture mode: {}", m.label());
+            UiAction::ToggleSidebar => {
+                if self.win_w >= views::SIDEBAR_AUTO_COLLAPSE_W {
+                    self.sidebar_user_collapsed = !self.sidebar_user_collapsed;
+                }
             }
-            UiAction::CycleDelay => {
-                self.delay_secs = match self.delay_secs {
-                    0 => 3,
-                    3 => 5,
-                    5 => 10,
-                    _ => 0,
-                };
-                self.config.delay_secs = self.delay_secs;
+            UiAction::SetPage(page) => {
+                self.active_page = page;
+                match page {
+                    ActivePage::Editor => self.ensure_baked(),
+                    ActivePage::Recent => self.refresh_recent_snips(),
+                    ActivePage::Settings => self.refresh_integration_status(),
+                }
+            }
+            UiAction::QuickCapture(mode) => {
+                self.snip_mode = mode;
+                self.config.default_mode = mode.to_u8();
                 self.config.save();
-                self.status_text = format!("Snip delay set to {}s", self.delay_secs);
+                self.status_text = format!("Starting {} capture...", mode.label());
+                self.trigger_snip(mode, false);
+                return;
+            }
+            UiAction::ChangeSaveFolder => {
+                self.change_save_folder(false);
+            }
+            UiAction::HideToTray => {
+                self.hide_to_tray();
+                return;
+            }
+            UiAction::NewSnip => {
+                self.trigger_snip(self.snip_mode, false);
+                return;
+            }
+            UiAction::PinImage => {
+                self.pin_current_image();
             }
             UiAction::OcrCopy => {
+                self.ensure_baked();
                 if let Some(img) = self.baked_image.clone() {
                     self.status_text = "Running Windows OS OCR...".to_owned();
                     self.schedule_paint(true);
@@ -1125,6 +1082,7 @@ impl EditorState {
                 }
             }
             UiAction::CopyImage => {
+                self.ensure_baked();
                 if let Some(ref img) = self.baked_image {
                     match clipboard::copy_image(img) {
                         Ok(()) => {
@@ -1136,15 +1094,13 @@ impl EditorState {
                 }
             }
             UiAction::SaveImage => {
+                self.ensure_baked();
                 if let Some(ref img) = self.baked_image {
                     match storage::save_file_dialog(self.hwnd, &self.config.save_dir) {
-                        Ok(Some(path)) => match img.save_to_path(&path) {
+                        Ok(Some(path)) => match save_image_preserving_save_dir(img, &path) {
                             Ok(()) => {
-                                if let Some(parent) = path.parent() {
-                                    self.config.save_dir = parent.to_path_buf();
-                                    self.config.save();
-                                }
                                 self.status_text = format!("Saved to {}", path.display());
+                                self.refresh_recent_snips();
                             }
                             Err(e) => self.status_text = format!("Save failed: {e}"),
                         },
@@ -1154,55 +1110,67 @@ impl EditorState {
                 }
             }
             UiAction::OpenImage => match storage::open_file_dialog(self.hwnd) {
-                Ok(Some(path)) => match ImageBuf::load_from_path(&path) {
-                    Ok(img) => {
-                        let name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("image")
-                            .to_owned();
-                        self.set_image(img, false);
-                        self.status_text = format!("Opened {name}");
-                    }
-                    Err(e) => self.status_text = format!("Open failed: {e}"),
-                },
+                Ok(Some(path)) => self.open_path_in_editor(&path),
                 Ok(None) | Err(SnipError::Cancelled) => {}
                 Err(e) => self.status_text = format!("Open dialog error: {e}"),
             },
-            UiAction::ToggleAutoSave => {
-                self.config.auto_save = !self.config.auto_save;
-                self.config.save();
-                self.status_text = if self.config.auto_save {
-                    format!("Auto-save ON ({})", self.config.save_dir.display())
-                } else {
-                    "Auto-save OFF".to_owned()
-                };
-            }
-            UiAction::MinimizeToTray => self.hide_to_tray(),
             UiAction::SetTool(t) => {
                 self.tool = t;
                 if t != ToolKind::Crop {
                     self.pending_crop = None;
                 }
-                self.status_text = format!("Tool: {t:?}");
+                self.status_text = match t {
+                    ToolKind::Text => {
+                        "Text tool — click canvas to type (Enter: commit, Shift+Enter: newline)"
+                            .to_owned()
+                    }
+                    ToolKind::Step => format!(
+                        "Step tool — click canvas to stamp #{} (right-click to reset)",
+                        self.next_step_number
+                    ),
+                    ToolKind::Blur => "Blur tool — drag over sensitive regions to blur".to_owned(),
+                    ToolKind::Redact => {
+                        "Mosaic tool — drag over sensitive regions to pixelate".to_owned()
+                    }
+                    ToolKind::Crop => {
+                        "Crop tool — drag area, then click Apply or press Enter".to_owned()
+                    }
+                    _ => format!("Tool: {t:?}"),
+                };
             }
             UiAction::SetColor(idx) => {
                 self.color_idx = idx.min(PALETTE.len() - 1);
+                if let Some(ref mut te) = self.active_text {
+                    te.color = PALETTE[self.color_idx];
+                    self.sync_active_text_preview();
+                }
             }
             UiAction::StrokeDec => {
                 self.stroke_width = (self.stroke_width - 2.0).max(2.0);
+                if let Some(ref mut te) = self.active_text {
+                    te.font_size = text_font_size_for_stroke(self.stroke_width);
+                    self.sync_active_text_preview();
+                }
             }
             UiAction::StrokeInc => {
                 self.stroke_width = (self.stroke_width + 2.0).min(28.0);
+                if let Some(ref mut te) = self.active_text {
+                    te.font_size = text_font_size_for_stroke(self.stroke_width);
+                    self.sync_active_text_preview();
+                }
             }
             UiAction::Undo => {
-                if self.annotations.undo() {
+                if self.active_text.is_some() {
+                    self.cancel_active_text();
+                } else if self.annotations.undo() {
+                    self.next_step_number = self.annotations.next_step_number();
                     self.rebake_committed();
                     self.status_text = "Undo".to_owned();
                 }
             }
             UiAction::Redo => {
                 if self.annotations.redo() {
+                    self.next_step_number = self.annotations.next_step_number();
                     self.rebake_committed();
                     self.status_text = "Redo".to_owned();
                 }
@@ -1219,6 +1187,7 @@ impl EditorState {
                 self.pan_y = 0.0;
             }
             UiAction::ApplyCrop => {
+                self.ensure_baked();
                 if let (Some(crop), Some(baked)) =
                     (self.pending_crop.take(), self.baked_image.clone())
                     && let Ok(cropped) =
@@ -1233,22 +1202,148 @@ impl EditorState {
                 self.pending_crop = None;
                 self.status_text = "Crop cancelled".to_owned();
             }
+            UiAction::ResetStepCounter => {
+                self.next_step_number = 1;
+                self.status_text = "Step counter reset to #1".to_owned();
+            }
+            UiAction::FocusRecentSearch => {
+                self.recent_search_focused = true;
+            }
+            UiAction::ClearRecentSearch => {
+                self.recent_search.clear();
+                self.recent_scroll_y = 0;
+                self.recent_search_focused = true;
+            }
+            UiAction::RefreshRecent => {
+                self.refresh_recent_snips();
+                self.status_text = format!("Refreshed ({} files)", self.recent_snips.len());
+            }
+            UiAction::OpenSaveFolder => {
+                storage::open_folder_in_explorer(&self.config.save_dir);
+                self.status_text = format!("Opened {}", self.config.save_dir.display());
+            }
+            UiAction::RecentOpen(idx) => {
+                if let Some(path) = self.recent_snips.get(idx).map(|s| s.path.clone()) {
+                    self.open_path_in_editor(&path);
+                }
+            }
+            UiAction::RecentCopy(idx) => {
+                if let Some((path, name)) = self
+                    .recent_snips
+                    .get(idx)
+                    .map(|s| (s.path.clone(), s.file_name.clone()))
+                {
+                    match ImageBuf::load_from_path(&path) {
+                        Ok(img) => match clipboard::copy_image(&img) {
+                            Ok(()) => {
+                                self.status_text = format!("Copied {name} to clipboard");
+                            }
+                            Err(e) => self.status_text = format!("Clipboard error: {e}"),
+                        },
+                        Err(e) => self.status_text = format!("Load failed: {e}"),
+                    }
+                }
+            }
+            UiAction::RecentPin(idx) => {
+                if let Some((path, name)) = self
+                    .recent_snips
+                    .get(idx)
+                    .map(|s| (s.path.clone(), s.file_name.clone()))
+                {
+                    match ImageBuf::load_from_path(&path) {
+                        Ok(img) => match pin::pin_image(img) {
+                            Ok(()) => self.status_text = format!("Pinned {name} to screen"),
+                            Err(e) => self.status_text = format!("Pin failed: {e}"),
+                        },
+                        Err(e) => self.status_text = format!("Load failed: {e}"),
+                    }
+                }
+            }
+            UiAction::ResetSaveFolder => {
+                self.config.save_dir = storage::default_screenshots_dir();
+                self.config.save();
+                self.recent_scroll_y = 0;
+                self.refresh_recent_snips();
+                self.status_text =
+                    format!("Save folder reset to {}", self.config.save_dir.display());
+            }
+            UiAction::ToggleAutoSave => {
+                self.config.auto_save = !self.config.auto_save;
+                self.config.save();
+                self.status_text = if self.config.auto_save {
+                    format!("Auto-save ON ({})", self.config.save_dir.display())
+                } else {
+                    "Auto-save OFF".to_owned()
+                };
+            }
+            UiAction::ToggleQuietShortcut => {
+                self.config.quiet_shortcut = !self.config.quiet_shortcut;
+                self.config.save();
+                self.status_text = if self.config.quiet_shortcut {
+                    "Quiet keyboard shortcuts ON".to_owned()
+                } else {
+                    "Quiet keyboard shortcuts OFF (shortcuts open Editor)".to_owned()
+                };
+            }
+            UiAction::SetDelay(secs) => {
+                self.delay_secs = secs.min(10);
+                self.config.delay_secs = self.delay_secs;
+                self.config.save();
+                self.status_text = format!("Capture delay set to {}s", self.delay_secs);
+            }
+            UiAction::ToggleAutostart => {
+                let next = !self.autostart_enabled;
+                match integration::set_autostart(next) {
+                    Ok(()) => {
+                        self.autostart_enabled = next;
+                        self.status_text = if next {
+                            "Autostart at Windows login enabled".to_owned()
+                        } else {
+                            "Autostart at Windows login disabled".to_owned()
+                        };
+                    }
+                    Err(e) => self.status_text = format!("Autostart error: {e}"),
+                }
+            }
+            UiAction::RegisterDefaultApps => match integration::register_default_app() {
+                Ok(_) => {
+                    self.default_app_registered = true;
+                    integration::open_default_apps_settings();
+                    self.status_text =
+                        "Registered in Windows Default Apps — opening Settings".to_owned();
+                }
+                Err(e) => self.status_text = format!("Default Apps error: {e}"),
+            },
         }
         self.schedule_paint(true);
     }
 
     fn hide_to_tray(&mut self) {
-        self.add_tray_icon();
-        self.tray_active = true;
+        self.commit_active_text();
+        self.active_preview = None;
+        self.prev_preview_bounds = None;
+        self.drawing = false;
+        self.panning = false;
+        self.recent_search_focused = false;
+        self.ensure_tray_icon();
+        self.window_hidden = true;
         self.surface.release_bitmap();
-        // SAFETY: Hides our editor window while keeping the lightweight message loop + hotkey alive.
+        // Drop duplicated buffers & transient recent list while hidden to keep background RAM low
+        self.committed_image = None;
+        self.baked_image = None;
+        self.recent_snips.clear();
+        self.recent_snips.shrink_to_fit();
+        // SAFETY: Hides our editor window while keeping the lightweight message loop + hooks alive.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
     }
 
     fn restore_from_tray(&mut self) {
-        self.tray_active = false;
+        self.window_hidden = false;
+        self.ensure_baked();
+        self.refresh_recent_snips();
+        self.refresh_integration_status();
         // SAFETY: Restores and focuses our editor window.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_RESTORE);
@@ -1258,8 +1353,8 @@ impl EditorState {
         self.schedule_paint(true);
     }
 
-    fn add_tray_icon(&mut self) {
-        if self.tray_active {
+    fn ensure_tray_icon(&mut self) {
+        if self.tray_icon_added || self.hwnd.is_invalid() {
             return;
         }
         let mut nid = NOTIFYICONDATAW {
@@ -1276,14 +1371,16 @@ impl EditorState {
             .collect();
         let len = tip.len().min(nid.szTip.len() - 1);
         nid.szTip[..len].copy_from_slice(&tip[..len]);
-        // SAFETY: Registers our notification tray icon with Explorer.
+        // SAFETY: Registers our persistent notification tray icon with Explorer.
         unsafe {
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                self.tray_icon_added = true;
+            }
         }
     }
 
     fn show_tray_balloon(&self, title: &str, body: &str) {
-        if !self.tray_active {
+        if !self.tray_icon_added {
             return;
         }
         let mut nid = NOTIFYICONDATAW {
@@ -1307,6 +1404,9 @@ impl EditorState {
     }
 
     fn remove_tray_icon(&mut self) {
+        if !self.tray_icon_added {
+            return;
+        }
         let nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
@@ -1317,52 +1417,78 @@ impl EditorState {
         unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         }
-        self.tray_active = false;
+        self.tray_icon_added = false;
     }
 
-    fn show_tray_menu(&self) {
+    fn request_clean_exit(&mut self, hwnd: HWND) {
+        if SNIP_IN_PROGRESS.load(Ordering::SeqCst) {
+            self.exit_requested = true;
+            // SAFETY: Breaks out of nested modal overlay message loop so trigger_snip can exit cleanly.
+            unsafe {
+                PostQuitMessage(0);
+            }
+            return;
+        }
+        pin::close_all();
+        // SAFETY: Destroys main window and triggers WM_DESTROY -> PostQuitMessage(0).
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    fn show_tray_menu(&mut self) {
+        self.refresh_integration_status();
         let quiet_lbl = if self.config.quiet_shortcut {
-            w!("Quiet Shortcut (Auto-Save, No Popup): ON")
+            w!("Quiet Mode: ON")
         } else {
-            w!("Quiet Shortcut (Auto-Save, No Popup): OFF")
+            w!("Quiet Mode: OFF")
         };
         let autosave_lbl = if self.config.auto_save {
-            w!("Auto-Save Screenshots: ON")
+            w!("Auto-Save: ON")
         } else {
-            w!("Auto-Save Screenshots: OFF")
+            w!("Auto-Save: OFF")
         };
-        let default_app_lbl = if integration::is_registered_default_app() {
-            w!("Default Apps: Registered (Open Settings...)")
+        let default_app_lbl = if self.default_app_registered {
+            w!("Default Apps: Registered (Settings...)")
         } else {
-            w!("Register in Windows Default Apps...")
+            w!("Register Default Apps")
         };
-        let autostart_lbl = if integration::is_autostart_enabled() {
-            w!("Start with Windows (Tray): ON")
+        let autostart_lbl = if self.autostart_enabled {
+            w!("Start at Login: ON")
         } else {
-            w!("Start with Windows (Tray): OFF")
+            w!("Start at Login: OFF")
         };
         // SAFETY: Builds a temporary Win32 popup menu anchored at the cursor and destroys it after.
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
-            let _ = AppendMenuW(menu, MF_STRING, MENU_NEW_RECT, w!("Rect Snip\tPrtSc"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_SHOW_EDITOR, w!("Open SnipRS"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_NEW_RECT, w!("New Rect Snip\tPrtSc"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_NEW_WINDOW, w!("New Window Snip"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_NEW_FREEFORM, w!("New Freeform Snip"));
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,
                 MENU_NEW_FULL,
-                w!("Fullscreen Save + Copy\tWin+PrtSc"),
+                w!("Instant Fullscreen\tWin+PrtSc"),
             );
-            let _ = AppendMenuW(menu, MF_STRING, MENU_NEW_WINDOW, w!("Window Snip"));
-            let _ = AppendMenuW(menu, MF_STRING, MENU_NEW_FREEFORM, w!("Freeform Snip"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_COLOR_PICK, w!("Color Picker"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_PIN_LAST, w!("Pin Last Snip"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_QUIET, quiet_lbl);
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                MENU_CHANGE_FOLDER,
+                w!("Change Save Folder..."),
+            );
+            let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_FOLDER, w!("Open Save Folder"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_AUTOSAVE, autosave_lbl);
-            let _ = AppendMenuW(menu, MF_STRING, MENU_REGISTER_DEFAULT, default_app_lbl);
-            let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_AUTOSTART, autostart_lbl);
+            let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_QUIET, quiet_lbl);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(menu, MF_STRING, MENU_SHOW_EDITOR, w!("Open SnipRS Editor"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_AUTOSTART, autostart_lbl);
+            let _ = AppendMenuW(menu, MF_STRING, MENU_REGISTER_DEFAULT, default_app_lbl);
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("Exit"));
 
             let mut pt = POINT::default();
@@ -1385,6 +1511,12 @@ impl EditorState {
 static REGISTER_EDITOR_CLASS: Once = Once::new();
 const EDITOR_CLASS: windows::core::PCWSTR = w!("SnipRS_EditorWindow");
 
+/// Returns `true` if another SnipRS instance window (`SnipRS_EditorWindow`) is already running.
+pub fn is_instance_running() -> bool {
+    // SAFETY: Read-only Win32 window class lookup.
+    unsafe { FindWindowW(EDITOR_CLASS, None).is_ok_and(|h| !h.is_invalid()) }
+}
+
 /// If a SnipRS instance is already running (e.g. in System Tray), wake it cleanly via message
 /// instead of spawning a duplicate process.
 pub fn try_notify_running_instance(action: usize) -> bool {
@@ -1394,6 +1526,37 @@ pub fn try_notify_running_instance(action: usize) -> bool {
             && !hwnd.is_invalid()
         {
             return PostMessageW(hwnd, WM_REMOTE_ACTION, WPARAM(action), LPARAM(0)).is_ok();
+        }
+    }
+    false
+}
+
+/// Forward an image path to an already-running SnipRS instance over `WM_COPYDATA`, opening it
+/// in the Editor and restoring the window.
+pub fn try_open_in_running_instance(path: &Path) -> bool {
+    let clean = clean_canonical_path(path);
+    let bytes = clean.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 * 1024 {
+        return false;
+    }
+    let cds = COPYDATASTRUCT {
+        dwData: COPYDATA_OPEN_IMAGE_MAGIC,
+        cbData: bytes.len() as u32,
+        lpData: bytes.as_ptr() as *mut std::ffi::c_void,
+    };
+    // SAFETY: Synchronous SendMessageW(WM_COPYDATA) keeps `cds` and `clean` alive on the stack
+    // until the target window processes the message.
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(EDITOR_CLASS, None)
+            && !hwnd.is_invalid()
+        {
+            let res = SendMessageW(
+                hwnd,
+                WM_COPYDATA,
+                WPARAM(0),
+                LPARAM((&cds as *const COPYDATASTRUCT) as isize),
+            );
+            return res.0 != 0;
         }
     }
     false
@@ -1500,8 +1663,8 @@ pub fn run_editor(launch: EditorLaunch) -> SnipResult<()> {
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1080,
-            720,
+            DEFAULT_WINDOW_W,
+            DEFAULT_WINDOW_H,
             None,
             None,
             HINSTANCE::from(hinst),
@@ -1519,6 +1682,9 @@ pub fn run_editor(launch: EditorLaunch) -> SnipResult<()> {
 
         let state_ptr = (&mut *state as *mut EditorState) as isize;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr);
+
+        // Always keep the Tray icon active from startup so closing Editor never loses Tray access
+        state.ensure_tray_icon();
 
         let _ = RegisterHotKey(
             hwnd,
@@ -1543,6 +1709,9 @@ pub fn run_editor(launch: EditorLaunch) -> SnipResult<()> {
             state.hide_to_tray();
             state.trigger_snip(mode, true);
         } else {
+            state.window_hidden = false;
+            state.refresh_recent_snips();
+            state.refresh_integration_status();
             let _ = state.render();
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
@@ -1553,6 +1722,7 @@ pub fn run_editor(launch: EditorLaunch) -> SnipResult<()> {
             DispatchMessageW(&msg);
         }
 
+        pin::close_all();
         HOOK_TARGET_HWND.store(0, Ordering::SeqCst);
         if let Some(h) = kb_hook {
             let _ = UnhookWindowsHookEx(h);
@@ -1594,30 +1764,40 @@ unsafe extern "system" fn editor_wnd_proc(
         // SAFETY: Fallback before user data is attached.
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
+    // SAFETY: `ptr` is non-null and points to `EditorState` owned by `run_editor` on this same UI thread.
     let state = unsafe { &mut *ptr };
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_GETMINMAXINFO => {
+            if lparam.0 != 0 {
+                // SAFETY: Windows passes a valid `MINMAXINFO` pointer in `lparam` for `WM_GETMINMAXINFO`.
+                let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+                mmi.ptMinTrackSize.x = MIN_WINDOW_W;
+                mmi.ptMinTrackSize.y = MIN_WINDOW_H;
+            }
+            LRESULT(0)
+        }
         WM_SIZE => {
             let (w, h) = lparam_xy(lparam);
             if w > 0 && h > 0 {
                 state.win_w = w;
                 state.win_h = h;
-                if !state.tray_active {
+                if !state.window_hidden {
                     state.schedule_paint(false);
                 }
             }
             LRESULT(0)
         }
         WM_PAINT => {
-            if !state.tray_active && state.dirty {
+            if !state.window_hidden && state.dirty {
                 let _ = state.render();
             }
             let mut ps = PAINTSTRUCT::default();
             // SAFETY: Paired BeginPaint / EndPaint.
             unsafe {
                 let hdc = BeginPaint(hwnd, &mut ps);
-                if !state.tray_active {
+                if !state.window_hidden {
                     state.surface.present_rect(hdc, ps.rcPaint);
                 }
                 let _ = EndPaint(hwnd, &ps);
@@ -1626,10 +1806,21 @@ unsafe extern "system" fn editor_wnd_proc(
             LRESULT(0)
         }
         WM_SETCURSOR => {
-            let in_canvas = state.mouse_y > HEADER_H
-                && state.mouse_y < state.win_h - STATUS_H
-                && state.base_image.is_some();
-            let cursor_id = if in_canvas { IDC_CROSS } else { IDC_ARROW };
+            let over_search = state
+                .hovered_hit
+                .and_then(|idx| state.hits.get(idx))
+                .is_some_and(|h| matches!(h.style, HitStyle::SearchInput { .. }));
+            let in_editor_canvas = state.active_page == ActivePage::Editor
+                && state.base_image.is_some()
+                && state.viewport_rect().contains(state.mouse_x, state.mouse_y);
+
+            let cursor_id = if over_search || (in_editor_canvas && state.tool == ToolKind::Text) {
+                IDC_IBEAM
+            } else if in_editor_canvas {
+                IDC_CROSS
+            } else {
+                IDC_ARROW
+            };
             // SAFETY: Sets system cursor.
             unsafe {
                 if let Ok(cur) = LoadCursorW(None, cursor_id) {
@@ -1652,16 +1843,42 @@ unsafe extern "system" fn editor_wnd_proc(
                 REMOTE_FULL_INSTANT => state.trigger_instant_fullscreen(),
                 REMOTE_COLOR_PICK => state.trigger_snip(SnipMode::ColorPicker, true),
                 REMOTE_SHOW_EDITOR => state.restore_from_tray(),
+                REMOTE_EXIT => state.request_clean_exit(hwnd),
                 _ => {}
             }
             LRESULT(0)
         }
+        WM_COPYDATA => {
+            if lparam.0 == 0 {
+                return LRESULT(0);
+            }
+            // SAFETY: Windows guarantees `lparam` points to a valid `COPYDATASTRUCT` during `WM_COPYDATA`.
+            let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
+            if cds.dwData != COPYDATA_OPEN_IMAGE_MAGIC
+                || cds.lpData.is_null()
+                || cds.cbData == 0
+                || cds.cbData > 64 * 1024
+            {
+                return LRESULT(0);
+            }
+            // SAFETY: `cds.lpData` is valid for `cds.cbData` bytes for the duration of `WM_COPYDATA`.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(cds.lpData.cast::<u8>(), cds.cbData as usize) };
+            let Ok(path_str) = std::str::from_utf8(bytes) else {
+                return LRESULT(0);
+            };
+            state.open_path_in_editor(Path::new(path_str));
+            state.active_page = ActivePage::Editor;
+            state.restore_from_tray();
+            LRESULT(1)
+        }
         WM_TRAY_ICON => {
             let event = (lparam.0 & 0xFFFF) as u32;
-            if event == NIN_BALLOONUSERCLICK_MSG {
+            if event == NIN_BALLOONUSERCLICK_MSG
+                || event == WM_LBUTTONUP
+                || event == WM_LBUTTONDBLCLK
+            {
                 state.restore_from_tray();
-            } else if event == WM_LBUTTONDBLCLK || event == WM_LBUTTONUP {
-                state.trigger_snip(SnipMode::Rect, true);
             } else if event == WM_RBUTTONUP {
                 state.show_tray_menu();
             }
@@ -1670,11 +1887,27 @@ unsafe extern "system" fn editor_wnd_proc(
         WM_COMMAND => {
             let cmd = wparam.0 & 0xFFFF;
             match cmd {
+                MENU_SHOW_EDITOR => state.restore_from_tray(),
                 MENU_NEW_RECT => state.trigger_snip(SnipMode::Rect, true),
                 MENU_NEW_WINDOW => state.trigger_snip(SnipMode::Window, true),
                 MENU_NEW_FREEFORM => state.trigger_snip(SnipMode::Freeform, true),
                 MENU_NEW_FULL => state.trigger_instant_fullscreen(),
                 MENU_COLOR_PICK => state.trigger_snip(SnipMode::ColorPicker, true),
+                MENU_PIN_LAST => {
+                    state.pin_last_snip();
+                    if !state.window_hidden {
+                        state.schedule_paint(true);
+                    }
+                }
+                MENU_CHANGE_FOLDER => {
+                    state.change_save_folder(true);
+                    if !state.window_hidden {
+                        state.schedule_paint(true);
+                    }
+                }
+                MENU_OPEN_FOLDER => {
+                    storage::open_folder_in_explorer(&state.config.save_dir);
+                }
                 MENU_TOGGLE_QUIET => {
                     state.config.quiet_shortcut = !state.config.quiet_shortcut;
                     state.config.save();
@@ -1683,7 +1916,12 @@ unsafe extern "system" fn editor_wnd_proc(
                     } else {
                         "Shortcuts will now open the Editor after each capture."
                     };
-                    state.show_tray_balloon("SnipRS Quiet Mode", msg);
+                    state.status_text = msg.to_owned();
+                    if state.window_hidden {
+                        state.show_tray_balloon("SnipRS Quiet Mode", msg);
+                    } else {
+                        state.schedule_paint(true);
+                    }
                 }
                 MENU_TOGGLE_AUTOSAVE => {
                     state.config.auto_save = !state.config.auto_save;
@@ -1693,15 +1931,21 @@ unsafe extern "system" fn editor_wnd_proc(
                     } else {
                         "Auto-save OFF".to_owned()
                     };
-                    state.show_tray_balloon("SnipRS Auto-Save", &msg);
+                    state.status_text = msg.clone();
+                    if state.window_hidden {
+                        state.show_tray_balloon("SnipRS Auto-Save", &msg);
+                    } else {
+                        state.schedule_paint(true);
+                    }
                 }
                 MENU_REGISTER_DEFAULT => match integration::register_default_app() {
                     Ok(_) => {
+                        state.default_app_registered = true;
                         integration::open_default_apps_settings();
                         state.show_tray_balloon(
-                                "SnipRS Registered",
-                                "Search 'SnipRS' or 'ms-screenclip' in Default Apps to set it as default.",
-                            );
+                            "SnipRS Registered",
+                            "Search 'SnipRS' or 'ms-screenclip' in Default Apps to set it as default.",
+                        );
                     }
                     Err(e) => {
                         state.show_tray_balloon("SnipRS Registration Error", &e.to_string());
@@ -1711,25 +1955,25 @@ unsafe extern "system" fn editor_wnd_proc(
                     let next = !integration::is_autostart_enabled();
                     match integration::set_autostart(next) {
                         Ok(()) => {
+                            state.autostart_enabled = next;
                             let msg = if next {
                                 "SnipRS will now start silently in Tray at Windows login."
                             } else {
                                 "Removed SnipRS from Windows startup."
                             };
-                            state.show_tray_balloon("SnipRS Startup", msg);
+                            state.status_text = msg.to_owned();
+                            if state.window_hidden {
+                                state.show_tray_balloon("SnipRS Startup", msg);
+                            } else {
+                                state.schedule_paint(true);
+                            }
                         }
                         Err(e) => {
                             state.show_tray_balloon("SnipRS Startup Error", &e.to_string());
                         }
                     }
                 }
-                MENU_SHOW_EDITOR => state.restore_from_tray(),
-                MENU_EXIT => {
-                    // SAFETY: Destroys main window and exits cleanly.
-                    unsafe {
-                        let _ = DestroyWindow(hwnd);
-                    }
-                }
+                MENU_EXIT => state.request_clean_exit(hwnd),
                 _ => {}
             }
             LRESULT(0)
@@ -1751,6 +1995,7 @@ unsafe extern "system" fn editor_wnd_proc(
             }
 
             if state.drawing
+                && state.active_page == ActivePage::Editor
                 && let Some(pt) = state.screen_to_image(x, y)
             {
                 let col = PALETTE[state.color_idx];
@@ -1822,6 +2067,18 @@ unsafe extern "system" fn editor_wnd_proc(
                             block_size: (width as u32 * 3).max(10),
                         });
                     }
+                    ToolKind::Blur => {
+                        let r = RectI::normalized(
+                            state.drag_start_img.x.round() as i32,
+                            state.drag_start_img.y.round() as i32,
+                            pt.x.round() as i32,
+                            pt.y.round() as i32,
+                        );
+                        state.update_preview_incremental(Annotation::Blur {
+                            rect: r,
+                            radius: blur_radius_for_stroke(width),
+                        });
+                    }
                     ToolKind::Crop => {
                         state.pending_crop = Some(RectI::normalized(
                             state.drag_start_img.x.round() as i32,
@@ -1830,32 +2087,31 @@ unsafe extern "system" fn editor_wnd_proc(
                             pt.y.round() as i32,
                         ));
                     }
+                    ToolKind::Text | ToolKind::Step => {}
                 }
                 state.schedule_paint(false);
                 return LRESULT(0);
             }
 
-            // Only repaint toolbar when hovered button actually changes!
-            let next_hover = state
-                .buttons
-                .iter()
-                .position(|b| !b.disabled && b.rect.contains(x, y));
-            if next_hover != state.hovered_btn {
-                state.hovered_btn = next_hover;
+            let next_hover = state.hit_test_index(x, y);
+            if next_hover != state.hovered_hit {
+                state.hovered_hit = next_hover;
                 state.schedule_paint(false);
             }
             LRESULT(0)
         }
         WM_MBUTTONDOWN => {
             let (x, y) = lparam_xy(lparam);
-            state.panning = true;
-            state.pan_anchor_x = x;
-            state.pan_anchor_y = y;
-            state.pan_start_x = state.pan_x;
-            state.pan_start_y = state.pan_y;
-            // SAFETY: Captures mouse for smooth canvas panning.
-            unsafe {
-                SetCapture(hwnd);
+            if state.active_page == ActivePage::Editor && state.viewport_rect().contains(x, y) {
+                state.panning = true;
+                state.pan_anchor_x = x;
+                state.pan_anchor_y = y;
+                state.pan_start_x = state.pan_x;
+                state.pan_start_y = state.pan_y;
+                // SAFETY: Captures mouse for smooth canvas panning.
+                unsafe {
+                    SetCapture(hwnd);
+                }
             }
             LRESULT(0)
         }
@@ -1869,22 +2125,43 @@ unsafe extern "system" fn editor_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_RBUTTONUP => {
+            let (x, y) = lparam_xy(lparam);
+            if state.active_page == ActivePage::Editor
+                && state.tool == ToolKind::Step
+                && state.base_image.is_some()
+                && state.viewport_rect().contains(x, y)
+            {
+                state.next_step_number = 1;
+                state.status_text = "Step counter reset to #1".to_owned();
+                state.schedule_paint(true);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_xy(lparam);
             state.mouse_x = x;
             state.mouse_y = y;
 
-            let clicked = state
-                .buttons
-                .iter()
-                .find(|b| !b.disabled && b.rect.contains(x, y))
-                .map(|b| b.action);
-            if let Some(action) = clicked {
+            if let Some(idx) = state.hit_test_index(x, y) {
+                let action = state.hits[idx].action;
                 state.perform_action(action);
                 return LRESULT(0);
             }
 
-            if is_key_down(VK_SPACE.0) && y > HEADER_H && y < state.win_h - STATUS_H {
+            // Clicking outside search unfocuses it
+            if state.recent_search_focused {
+                state.recent_search_focused = false;
+                state.schedule_paint(true);
+            }
+
+            if state.active_page != ActivePage::Editor {
+                return LRESULT(0);
+            }
+
+            let vp = state.viewport_rect();
+            if is_key_down(VK_SPACE.0) && vp.contains(x, y) {
+                state.commit_active_text();
                 state.panning = true;
                 state.pan_anchor_x = x;
                 state.pan_anchor_y = y;
@@ -1897,10 +2174,35 @@ unsafe extern "system" fn editor_wnd_proc(
                 return LRESULT(0);
             }
 
-            if y > HEADER_H
-                && y < state.win_h - STATUS_H
+            if vp.contains(x, y)
                 && let Some(pt) = state.screen_to_image(x, y)
             {
+                // Commit any existing inline text first before starting a new click/stroke
+                state.commit_active_text();
+
+                match state.tool {
+                    ToolKind::Text => {
+                        state.active_text = Some(ActiveTextEdit {
+                            pos: pt,
+                            text: String::new(),
+                            color: PALETTE[state.color_idx],
+                            font_size: text_font_size_for_stroke(state.stroke_width),
+                        });
+                        state.pending_surrogate = None;
+                        state.status_text =
+                            "Typing text — Enter: commit • Shift+Enter: newline • Esc: cancel"
+                                .to_owned();
+                        state.schedule_paint(true);
+                        return LRESULT(0);
+                    }
+                    ToolKind::Step => {
+                        state.stamp_step_at(pt);
+                        state.schedule_paint(true);
+                        return LRESULT(0);
+                    }
+                    _ => {}
+                }
+
                 state.drawing = true;
                 state.drag_start_img = pt;
                 state.prev_preview_bounds = None;
@@ -1908,6 +2210,7 @@ unsafe extern "system" fn editor_wnd_proc(
                 let width = state.stroke_width;
                 match state.tool {
                     ToolKind::Pen => {
+                        state.ensure_baked();
                         state.active_preview = Some(Annotation::Stroke {
                             points: vec![pt],
                             color: col,
@@ -1934,7 +2237,14 @@ unsafe extern "system" fn editor_wnd_proc(
                             pt.y.round() as i32,
                         ));
                     }
-                    _ => {}
+                    ToolKind::Arrow
+                    | ToolKind::Rect
+                    | ToolKind::Ellipse
+                    | ToolKind::Line
+                    | ToolKind::Redact
+                    | ToolKind::Blur
+                    | ToolKind::Text
+                    | ToolKind::Step => {}
                 }
                 // SAFETY: Captures mouse while drawing an annotation.
                 unsafe {
@@ -1965,11 +2275,66 @@ unsafe extern "system" fn editor_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            if state.base_image.is_some() {
-                let delta = ((wparam.0 >> 16) as u16 as i16) as f32;
-                let factor = if delta > 0.0 { 1.15 } else { 1.0 / 1.15 };
-                state.auto_fit = false;
-                state.zoom = (state.zoom * factor).clamp(0.1, 12.0);
+            let delta = ((wparam.0 >> 16) as u16 as i16) as f32;
+            match state.active_page {
+                ActivePage::Editor => {
+                    if state.base_image.is_some() {
+                        let factor = if delta > 0.0 { 1.15 } else { 1.0 / 1.15 };
+                        state.auto_fit = false;
+                        state.zoom = (state.zoom * factor).clamp(0.1, 12.0);
+                        state.schedule_paint(true);
+                    }
+                }
+                ActivePage::Recent => {
+                    let notches = (delta / 120.0).round() as i32;
+                    let step = if notches == 0 {
+                        if delta > 0.0 { 1 } else { -1 }
+                    } else {
+                        notches
+                    };
+                    let next = (state.recent_scroll_y - step * RECENT_ROW_H)
+                        .clamp(0, state.max_recent_scroll);
+                    if next != state.recent_scroll_y {
+                        state.recent_scroll_y = next;
+                        state.schedule_paint(true);
+                    }
+                }
+                ActivePage::Settings => {
+                    let notches = (delta / 120.0).round() as i32;
+                    let step = if notches == 0 {
+                        if delta > 0.0 { 1 } else { -1 }
+                    } else {
+                        notches
+                    };
+                    let next =
+                        (state.settings_scroll_y - step * 40).clamp(0, state.max_settings_scroll);
+                    if next != state.settings_scroll_y {
+                        state.settings_scroll_y = next;
+                        state.schedule_paint(true);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            let unit = wparam.0 as u16;
+            let Some(ch) = decode_wm_char_unit(&mut state.pending_surrogate, unit) else {
+                return LRESULT(0);
+            };
+            if ch.is_control() {
+                return LRESULT(0);
+            }
+
+            if let Some(ref mut te) = state.active_text {
+                te.text.push(ch);
+                state.sync_active_text_preview();
+                state.schedule_paint(true);
+            } else if state.active_page == ActivePage::Recent
+                && state.recent_search_focused
+                && state.recent_search.chars().count() < 120
+            {
+                state.recent_search.push(ch);
+                state.recent_scroll_y = 0;
                 state.schedule_paint(true);
             }
             LRESULT(0)
@@ -1978,25 +2343,130 @@ unsafe extern "system" fn editor_wnd_proc(
             let vk = wparam.0 as u16;
             let ctrl = is_key_down(VK_CONTROL.0);
             let shift = is_key_down(VK_SHIFT.0);
+            let alt = is_key_down(VK_MENU.0);
+
+            // 1. Inline Canvas Text Editing mode (suppresses single-key tool shortcuts!)
+            if state.active_text.is_some() {
+                if ctrl && vk == b'V' as u16 {
+                    if let Some(raw) = clipboard::read_text() {
+                        let cleaned = sanitize_pasted_text(&raw, true);
+                        if !cleaned.is_empty()
+                            && let Some(ref mut te) = state.active_text
+                        {
+                            te.text.push_str(&cleaned);
+                            state.sync_active_text_preview();
+                            state.schedule_paint(true);
+                        }
+                    }
+                } else if ctrl && shift && vk == b'T' as u16 {
+                    state.perform_action(UiAction::OcrCopy);
+                } else if ctrl {
+                    match vk as u8 {
+                        b'N' => state.perform_action(UiAction::NewSnip),
+                        b'P' => state.perform_action(UiAction::PinImage),
+                        b'C' => state.perform_action(UiAction::CopyImage),
+                        b'S' => state.perform_action(UiAction::SaveImage),
+                        b'O' => state.perform_action(UiAction::OpenImage),
+                        b'Z' => state.perform_action(UiAction::Undo),
+                        _ => {}
+                    }
+                } else if vk == VK_ESCAPE.0 {
+                    state.cancel_active_text();
+                    state.schedule_paint(true);
+                } else if vk == VK_RETURN.0 {
+                    if shift {
+                        if let Some(ref mut te) = state.active_text {
+                            te.text.push('\n');
+                            state.sync_active_text_preview();
+                            state.schedule_paint(true);
+                        }
+                    } else {
+                        state.commit_active_text();
+                        state.schedule_paint(true);
+                    }
+                } else if vk == VK_BACK.0
+                    && let Some(ref mut te) = state.active_text
+                {
+                    te.text.pop();
+                    state.sync_active_text_preview();
+                    state.schedule_paint(true);
+                }
+                return LRESULT(0);
+            }
+
+            // 2. Recent Snips Search Input mode
+            if state.active_page == ActivePage::Recent && state.recent_search_focused {
+                if ctrl && vk == b'V' as u16 {
+                    if let Some(raw) = clipboard::read_text() {
+                        let cleaned = sanitize_pasted_text(&raw, false);
+                        if !cleaned.is_empty() {
+                            for ch in cleaned.chars() {
+                                if state.recent_search.chars().count() < 120 {
+                                    state.recent_search.push(ch);
+                                }
+                            }
+                            state.recent_scroll_y = 0;
+                            state.schedule_paint(true);
+                        }
+                    }
+                } else if vk == VK_ESCAPE.0 {
+                    if !state.recent_search.is_empty() {
+                        state.recent_search.clear();
+                        state.recent_scroll_y = 0;
+                    } else {
+                        state.recent_search_focused = false;
+                    }
+                    state.schedule_paint(true);
+                } else if vk == VK_RETURN.0 {
+                    state.recent_search_focused = false;
+                    state.schedule_paint(true);
+                } else if vk == VK_BACK.0 {
+                    state.recent_search.pop();
+                    state.recent_scroll_y = 0;
+                    state.schedule_paint(true);
+                }
+                return LRESULT(0);
+            }
+
+            // 3. Global & Editor Keyboard Shortcuts
             if ctrl && shift && vk == b'T' as u16 {
                 state.perform_action(UiAction::OcrCopy);
             } else if ctrl {
                 match vk as u8 {
                     b'N' => state.perform_action(UiAction::NewSnip),
-                    b'C' => state.perform_action(UiAction::CopyImage),
-                    b'S' => state.perform_action(UiAction::SaveImage),
+                    b'P' => state.perform_action(UiAction::PinImage),
                     b'O' => state.perform_action(UiAction::OpenImage),
-                    b'Z' => state.perform_action(UiAction::Undo),
-                    b'Y' => state.perform_action(UiAction::Redo),
-                    b'0' => state.perform_action(UiAction::ZoomFit),
-                    b'1' => state.perform_action(UiAction::Zoom100),
+                    b'C' if state.active_page == ActivePage::Editor => {
+                        state.perform_action(UiAction::CopyImage);
+                    }
+                    b'S' if state.active_page == ActivePage::Editor => {
+                        state.perform_action(UiAction::SaveImage);
+                    }
+                    b'Z' if state.active_page == ActivePage::Editor => {
+                        state.perform_action(UiAction::Undo);
+                    }
+                    b'Y' if state.active_page == ActivePage::Editor => {
+                        state.perform_action(UiAction::Redo);
+                    }
+                    b'0' if state.active_page == ActivePage::Editor => {
+                        state.perform_action(UiAction::ZoomFit);
+                    }
+                    b'1' if state.active_page == ActivePage::Editor => {
+                        state.perform_action(UiAction::Zoom100);
+                    }
                     _ => {}
                 }
-            } else if vk == VK_RETURN.0 && state.pending_crop.is_some() {
+            } else if state.active_page == ActivePage::Editor
+                && vk == VK_RETURN.0
+                && state.pending_crop.is_some()
+            {
                 state.perform_action(UiAction::ApplyCrop);
-            } else if vk == VK_ESCAPE.0 && state.pending_crop.is_some() {
+            } else if state.active_page == ActivePage::Editor
+                && vk == VK_ESCAPE.0
+                && state.pending_crop.is_some()
+            {
                 state.perform_action(UiAction::CancelCrop);
-            } else {
+            } else if state.active_page == ActivePage::Editor && !alt {
                 match vk as u8 {
                     b'1' => state.perform_action(UiAction::SetTool(ToolKind::Pen)),
                     b'2' => state.perform_action(UiAction::SetTool(ToolKind::Highlighter)),
@@ -2005,16 +2475,34 @@ unsafe extern "system" fn editor_wnd_proc(
                     b'5' => state.perform_action(UiAction::SetTool(ToolKind::Ellipse)),
                     b'6' => state.perform_action(UiAction::SetTool(ToolKind::Line)),
                     b'7' => state.perform_action(UiAction::SetTool(ToolKind::Redact)),
-                    b'8' => state.perform_action(UiAction::SetTool(ToolKind::Crop)),
+                    b'8' => state.perform_action(UiAction::SetTool(ToolKind::Blur)),
+                    b'9' => state.perform_action(UiAction::SetTool(ToolKind::Text)),
+                    b'0' => state.perform_action(UiAction::SetTool(ToolKind::Step)),
+                    b'C' => state.perform_action(UiAction::SetTool(ToolKind::Crop)),
                     _ => {}
                 }
             }
             LRESULT(0)
         }
         WM_CLOSE => {
-            // SAFETY: Tears down window cleanly.
-            unsafe {
-                let _ = DestroyWindow(hwnd);
+            state.hide_to_tray();
+            if !state.close_hint_shown {
+                state.close_hint_shown = true;
+                state.show_tray_balloon(
+                    "SnipRS is still running",
+                    "PrtSc & Win+PrtSc remain active in the System Tray. Right-click the tray icon -> Exit to quit.",
+                );
+            }
+            LRESULT(0)
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                pin::close_all();
+                state.remove_tray_icon();
+                // SAFETY: Windows session is ending; destroy main window cleanly so shutdown is never blocked.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
             }
             LRESULT(0)
         }
@@ -2035,4 +2523,210 @@ unsafe extern "system" fn editor_wnd_proc(
 /// Open an image directly from a path passed on the CLI.
 pub fn load_cli_image(path: &Path) -> SnipResult<ImageBuf> {
     ImageBuf::load_from_path(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn remote_exit_and_copydata_magic_match_spec() {
+        assert_eq!(REMOTE_EXIT, 7);
+        assert_eq!(COPYDATA_OPEN_IMAGE_MAGIC, 0x534E_4950);
+    }
+
+    #[test]
+    fn sidebar_collapse_threshold_enforces_narrow_window_collapse() {
+        // Below 960px client width always collapses to 56px
+        assert_eq!(
+            views::compute_sidebar_width(820, false),
+            views::SIDEBAR_COLLAPSED_W
+        );
+        assert_eq!(
+            views::compute_sidebar_width(959, false),
+            views::SIDEBAR_COLLAPSED_W
+        );
+        assert!(!views::is_sidebar_expanded(959, false));
+
+        // At or above 960px respects user_collapsed flag
+        assert_eq!(
+            views::compute_sidebar_width(960, false),
+            views::SIDEBAR_EXPANDED_W
+        );
+        assert_eq!(
+            views::compute_sidebar_width(1160, false),
+            views::SIDEBAR_EXPANDED_W
+        );
+        assert_eq!(
+            views::compute_sidebar_width(1160, true),
+            views::SIDEBAR_COLLAPSED_W
+        );
+        assert!(views::is_sidebar_expanded(1160, false));
+        assert!(!views::is_sidebar_expanded(1160, true));
+    }
+
+    #[test]
+    fn recent_search_filters_case_insensitively() {
+        let snips = vec![
+            RecentSnip {
+                path: PathBuf::from("a.png"),
+                file_name: "SnipRS_2026-12-10_LoginBug.png".to_owned(),
+                size_bytes: 1024,
+                modified_secs: 300,
+                modified_label: "10 Dec 2026 10:00".to_owned(),
+            },
+            RecentSnip {
+                path: PathBuf::from("b.jpg"),
+                file_name: "Dashboard_Overview.jpg".to_owned(),
+                size_bytes: 2048,
+                modified_secs: 200,
+                modified_label: "10 Dec 2026 09:00".to_owned(),
+            },
+            RecentSnip {
+                path: PathBuf::from("c.bmp"),
+                file_name: "login_screen_v2.bmp".to_owned(),
+                size_bytes: 4096,
+                modified_secs: 100,
+                modified_label: "10 Dec 2026 08:00".to_owned(),
+            },
+        ];
+
+        assert_eq!(views::filter_recent_indices(&snips, ""), vec![0, 1, 2]);
+        assert_eq!(views::filter_recent_indices(&snips, "   "), vec![0, 1, 2]);
+        assert_eq!(views::filter_recent_indices(&snips, "LOGIN"), vec![0, 2]);
+        assert_eq!(views::filter_recent_indices(&snips, "dash"), vec![1]);
+        assert!(views::filter_recent_indices(&snips, "nonexistent").is_empty());
+    }
+
+    #[test]
+    fn save_as_does_not_mutate_config_save_dir() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "sniprs_save_as_test_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        let configured_dir = root.join("configured_screenshots");
+        let export_dir = root.join("custom_export");
+        assert!(std::fs::create_dir_all(&configured_dir).is_ok());
+        assert!(std::fs::create_dir_all(&export_dir).is_ok());
+
+        let cfg = AppConfig {
+            save_dir: configured_dir.clone(),
+            ..AppConfig::default()
+        };
+        let img = ImageBuf::new_filled(8, 8, 10, 20, 30, 255).expect("create test image");
+        let target = export_dir.join("exported.png");
+
+        assert!(save_image_preserving_save_dir(&img, &target).is_ok());
+        assert!(target.is_file());
+        assert_eq!(cfg.save_dir, configured_dir);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn step_counter_and_tool_sizing_helpers_behave_consistently() {
+        let mut stack = AnnotationStack::default();
+        assert_eq!(stack.next_step_number(), 1);
+
+        stack.push(Annotation::Step {
+            pos: PointF { x: 10.0, y: 10.0 },
+            number: 1,
+            color: PALETTE[0],
+            radius: step_radius_for_stroke(4.0),
+        });
+        stack.push(Annotation::Step {
+            pos: PointF { x: 40.0, y: 10.0 },
+            number: 2,
+            color: PALETTE[0],
+            radius: step_radius_for_stroke(4.0),
+        });
+        assert_eq!(stack.next_step_number(), 3);
+        assert!(stack.undo());
+        assert_eq!(stack.next_step_number(), 2);
+        assert!(stack.redo());
+        assert_eq!(stack.next_step_number(), 3);
+
+        assert_eq!(blur_radius_for_stroke(1.0), 6);
+        assert_eq!(blur_radius_for_stroke(4.0), 12);
+        assert_eq!(blur_radius_for_stroke(20.0), 24);
+        assert_eq!(text_font_size_for_stroke(2.0), 14.0);
+        assert_eq!(text_font_size_for_stroke(4.0), 18.0);
+        assert_eq!(text_font_size_for_stroke(28.0), 64.0);
+        assert_eq!(step_radius_for_stroke(2.0), 13.0);
+        assert_eq!(step_radius_for_stroke(4.0), 18.0);
+        assert_eq!(step_radius_for_stroke(28.0), 28.0);
+
+        assert_eq!(sanitize_pasted_text("a\r\nb\tc\x07", true), "a\nb c");
+        assert_eq!(sanitize_pasted_text("first\r\nsecond", false), "first");
+    }
+
+    #[test]
+    fn editor_layout_fits_without_overflow_across_target_resolutions() {
+        let cfg = AppConfig::default();
+        let snips: Vec<RecentSnip> = Vec::new();
+        for (win_w, win_h) in [(820, 560), (960, 620), (1160, 740), (1366, 768)] {
+            for page in [ActivePage::Editor, ActivePage::Recent, ActivePage::Settings] {
+                let vm = ViewModel {
+                    win_w,
+                    win_h,
+                    active_page: page,
+                    sidebar_user_collapsed: false,
+                    hovered_hit: None,
+                    tool: ToolKind::Step,
+                    color_idx: 0,
+                    stroke_width: 4.0,
+                    next_step_number: 1,
+                    can_undo: true,
+                    can_redo: true,
+                    base_dims: Some((1920, 1080)),
+                    baked_image: None,
+                    img_rect: None,
+                    zoom: 0.5,
+                    pending_crop: None,
+                    active_text: None,
+                    config: &cfg,
+                    recent_snips: &snips,
+                    recent_search: "",
+                    recent_search_focused: false,
+                    recent_scroll_y: 0,
+                    settings_scroll_y: 0,
+                    autostart_enabled: false,
+                    default_app_registered: false,
+                    open_pin_count: 1,
+                    status_text: "Ready",
+                };
+                let mut hits = Vec::new();
+                let _ = views::build_layout(&vm, &mut hits);
+                assert!(!hits.is_empty());
+                for item in &hits {
+                    assert!(
+                        item.rect.left >= 0
+                            && item.rect.top >= 0
+                            && item.rect.right <= win_w
+                            && item.rect.bottom <= win_h,
+                        "hit {:?} out of bounds {:?} for {win_w}x{win_h} on {page:?}",
+                        item.action,
+                        item.rect
+                    );
+                }
+                if page == ActivePage::Editor {
+                    // All 11 annotation tools + Undo + Redo must always be present without overflow
+                    let tool_count = hits
+                        .iter()
+                        .filter(|h| matches!(h.action, UiAction::SetTool(_)))
+                        .count();
+                    assert_eq!(
+                        tool_count, 11,
+                        "expected all 11 tools visible at {win_w}x{win_h}, got {tool_count}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -2,9 +2,12 @@ use std::ptr;
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+    SetClipboardData,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 use windows::core::w;
 
@@ -106,4 +109,68 @@ pub fn copy_text(text: &str) -> SnipResult<()> {
         }
     }
     Ok(())
+}
+
+fn decode_utf16_nul_terminated(units: &[u16]) -> Option<String> {
+    let len = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    if len == 0 {
+        return None;
+    }
+    let decoded = String::from_utf16_lossy(&units[..len]);
+    if decoded.is_empty() {
+        None
+    } else {
+        Some(decoded)
+    }
+}
+
+/// Safely read UTF-8 text from the Windows clipboard (`CF_UNICODETEXT`).
+/// Returns `None` if clipboard text is unavailable or empty.
+pub fn read_text() -> Option<String> {
+    let _guard = ClipboardGuard::open(HWND::default()).ok()?;
+    // SAFETY: Clipboard is exclusively held by `_guard`, and `GlobalLock` returns a pointer
+    // aligned for `u16` backed by at least `GlobalSize(hglobal)` bytes until `GlobalUnlock`.
+    unsafe {
+        let handle = GetClipboardData(u32::from(CF_UNICODETEXT.0)).ok()?;
+        if handle.is_invalid() || handle.0.is_null() {
+            return None;
+        }
+        let hglobal = HGLOBAL(handle.0);
+        let byte_len = GlobalSize(hglobal);
+        let max_u16s = byte_len / 2;
+        if max_u16s == 0 {
+            return None;
+        }
+        let locked = GlobalLock(hglobal);
+        if locked.is_null() {
+            return None;
+        }
+        let units = std::slice::from_raw_parts(locked.cast::<u16>(), max_u16s);
+        let result = decode_utf16_nul_terminated(units);
+        let _ = GlobalUnlock(hglobal);
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_utf16_nul_terminated_handles_normal_empty_and_unterminated() {
+        let hello: Vec<u16> = "Hello, SnipRS!\0trailing".encode_utf16().collect();
+        assert_eq!(
+            decode_utf16_nul_terminated(&hello).as_deref(),
+            Some("Hello, SnipRS!")
+        );
+
+        let no_nul: Vec<u16> = "NoNul".encode_utf16().collect();
+        assert_eq!(
+            decode_utf16_nul_terminated(&no_nul).as_deref(),
+            Some("NoNul")
+        );
+
+        assert_eq!(decode_utf16_nul_terminated(&[0]), None);
+        assert_eq!(decode_utf16_nul_terminated(&[]), None);
+    }
 }

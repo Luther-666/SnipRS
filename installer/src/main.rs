@@ -466,7 +466,7 @@ impl SetupApp {
 
         let title = match self.stage {
             SetupStage::ReadyInstall | SetupStage::Installed => {
-                format!("{APP_NAME} Setup  v{APP_VERSION}")
+                format!("{APP_NAME} Setup v{APP_VERSION}")
             }
             SetupStage::ReadyUninstall | SetupStage::Uninstalled => {
                 format!("Uninstall {APP_NAME}")
@@ -553,7 +553,7 @@ impl SetupApp {
                     (
                         HitTarget::CheckDefaultApp,
                         self.opts.register_default_app,
-                        "Register in Windows Default Apps (ms-screenclip, .png, .bmp)",
+                        "Register in Windows Default Apps (ms-screenclip, .png, .jpg, .bmp)",
                     ),
                     (
                         HitTarget::CheckLaunch,

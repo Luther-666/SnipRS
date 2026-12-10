@@ -5,19 +5,19 @@ use std::ptr;
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
-    DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_SWISS, FW_NORMAL, FW_SEMIBOLD,
-    GdiFlush, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SRCCOPY, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOCLIP,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
+    FF_SWISS, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, GdiFlush, HBITMAP, HDC, HFONT, HGDIOBJ,
+    OUT_DEFAULT_PRECIS, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
 use windows::core::w;
 
 use crate::error::{SnipError, SnipResult};
 use crate::image_buf::ImageBuf;
-use crate::raster::{Color, RectI};
+use crate::raster::{Color, PointF, RectI};
 
 #[derive(Clone, Copy, Debug)]
 pub enum TextAlign {
@@ -349,6 +349,329 @@ unsafe fn make_font(height: i32, weight: i32) -> HFONT {
             u32::from(DEFAULT_PITCH.0 | FF_SWISS.0),
             w!("Segoe UI"),
         )
+    }
+}
+
+unsafe fn make_aa_font(height: i32, weight: i32) -> HFONT {
+    // SAFETY: Standard Win32 CreateFontW with literal wide face name and grayscale AA quality.
+    unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            u32::from(DEFAULT_CHARSET.0),
+            u32::from(OUT_DEFAULT_PRECIS.0),
+            u32::from(CLIP_DEFAULT_PRECIS.0),
+            u32::from(ANTIALIASED_QUALITY.0),
+            u32::from(DEFAULT_PITCH.0 | FF_SWISS.0),
+            w!("Segoe UI"),
+        )
+    }
+}
+
+struct TempDc(HDC);
+
+impl Drop for TempDc {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Paired with CreateCompatibleDC in offscreen text helpers.
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
+        }
+    }
+}
+
+struct TempFont(HFONT);
+
+impl Drop for TempFont {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Paired with CreateFontW in offscreen text helpers.
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.0.0));
+            }
+        }
+    }
+}
+
+struct TempSelectedBitmap {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+}
+
+impl Drop for TempSelectedBitmap {
+    fn drop(&mut self) {
+        // SAFETY: Restores previous bitmap before deleting owned temporary DIBSection.
+        unsafe {
+            if !self.dc.is_invalid() && !self.old.is_invalid() {
+                SelectObject(self.dc, self.old);
+            }
+            if !self.bitmap.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            }
+        }
+    }
+}
+
+fn measure_lines_with_dc(dc: HDC, text: &str) -> (i32, i32, i32) {
+    let mut sample: Vec<u16> = "Ag".encode_utf16().collect();
+    let mut sample_rc = RECT::default();
+    // SAFETY: `dc` has a valid selected font; `sample` is non-empty UTF-16.
+    unsafe {
+        DrawTextW(
+            dc,
+            &mut sample,
+            &mut sample_rc,
+            DT_CALCRECT | DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX,
+        );
+    }
+    let line_h = (sample_rc.bottom - sample_rc.top).max(1);
+    let mut max_w = 0i32;
+    let mut line_count = 0i32;
+    for raw_line in text.split('\n') {
+        line_count += 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        let mut wide: Vec<u16> = line.encode_utf16().collect();
+        let mut rc = RECT::default();
+        // SAFETY: `dc` has a valid selected font; `wide` is valid UTF-16.
+        unsafe {
+            DrawTextW(
+                dc,
+                &mut wide,
+                &mut rc,
+                DT_CALCRECT | DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+        max_w = max_w.max(rc.right - rc.left);
+    }
+    (max_w, line_h.saturating_mul(line_count), line_h)
+}
+
+/// Measure pixel `(width, height)` of multi-line (`\n`-delimited) `Segoe UI` text.
+pub fn measure_multiline_text(text: &str, font_size: f32, bold: bool) -> (i32, i32) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let px = if font_size.is_finite() {
+        font_size.round().clamp(8.0, 200.0) as i32
+    } else {
+        16
+    };
+    let weight = if bold {
+        FW_BOLD.0 as i32
+    } else {
+        FW_NORMAL.0 as i32
+    };
+    // SAFETY: Creates a short-lived memory DC and font, both freed via RAII guards.
+    let dc = TempDc(unsafe { CreateCompatibleDC(None) });
+    if dc.0.is_invalid() {
+        return (0, 0);
+    }
+    // SAFETY: Standard Win32 CreateFontW call; freed by TempFont after deselection.
+    let font = TempFont(unsafe { make_aa_font(-px, weight) });
+    if font.0.is_invalid() {
+        return (0, 0);
+    }
+    // SAFETY: Selects `font` into `dc`, measures text, and restores `old_font` before drop.
+    let (w, h, _) = unsafe {
+        let old_font = SelectObject(dc.0, HGDIOBJ(font.0.0));
+        let dims = measure_lines_with_dc(dc.0, text);
+        SelectObject(dc.0, old_font);
+        dims
+    };
+    (w, h)
+}
+
+/// Rasterize multi-line `Segoe UI` text directly onto `img` using an offscreen 32bpp DIBSection
+/// with `ANTIALIASED_QUALITY` grayscale alpha extraction and an optional 1px dark drop shadow.
+pub fn rasterize_text_to_image(
+    img: &mut ImageBuf,
+    pos: PointF,
+    text: &str,
+    font_size: f32,
+    bold: bool,
+    color: Color,
+    shadow: bool,
+) {
+    if text.is_empty()
+        || color.a == 0
+        || img.width == 0
+        || img.height == 0
+        || !pos.x.is_finite()
+        || !pos.y.is_finite()
+    {
+        return;
+    }
+    let px = if font_size.is_finite() {
+        font_size.round().clamp(8.0, 200.0) as i32
+    } else {
+        16
+    };
+    let weight = if bold {
+        FW_BOLD.0 as i32
+    } else {
+        FW_NORMAL.0 as i32
+    };
+
+    // SAFETY: Creates a short-lived memory DC and font, both freed via RAII guards.
+    let dc = TempDc(unsafe { CreateCompatibleDC(None) });
+    if dc.0.is_invalid() {
+        return;
+    }
+    // SAFETY: Standard Win32 CreateFontW call; freed by TempFont after deselection.
+    let font = TempFont(unsafe { make_aa_font(-px, weight) });
+    if font.0.is_invalid() {
+        return;
+    }
+
+    // SAFETY: Selects `font` into `dc` and restores `old_font` before exiting scope.
+    unsafe {
+        let old_font = SelectObject(dc.0, HGDIOBJ(font.0.0));
+        let (tw, th, line_h) = measure_lines_with_dc(dc.0, text);
+        if tw <= 0 || th <= 0 {
+            SelectObject(dc.0, old_font);
+            return;
+        }
+
+        let pad: i32 = 2;
+        let dib_w = tw.saturating_add(pad * 2).clamp(1, 8192);
+        let dib_h = th.saturating_add(pad * 2).clamp(1, 8192);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: dib_w,
+                biHeight: -dib_h, // top-down 32bpp BGRA
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            bmiColors: [Default::default()],
+        };
+
+        let mut bits: *mut c_void = ptr::null_mut();
+        let Ok(hbm) = CreateDIBSection(dc.0, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            SelectObject(dc.0, old_font);
+            return;
+        };
+        if hbm.is_invalid() || bits.is_null() {
+            if !hbm.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(hbm.0));
+            }
+            SelectObject(dc.0, old_font);
+            return;
+        }
+
+        let old_bm = SelectObject(dc.0, HGDIOBJ(hbm.0));
+        let _bm_guard = TempSelectedBitmap {
+            dc: dc.0,
+            bitmap: hbm,
+            old: old_bm,
+        };
+
+        let byte_len = (dib_w as usize) * (dib_h as usize) * 4;
+        std::slice::from_raw_parts_mut(bits.cast::<u8>(), byte_len).fill(0);
+
+        SetBkMode(dc.0, TRANSPARENT);
+        SetTextColor(dc.0, COLORREF(0x00FF_FFFF)); // pure white glyphs on black bg
+
+        for (idx, raw_line) in text.split('\n').enumerate() {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            if line.is_empty() {
+                continue;
+            }
+            let y_top = pad.saturating_add((idx as i32).saturating_mul(line_h));
+            if y_top >= dib_h {
+                break;
+            }
+            let mut wide: Vec<u16> = line.encode_utf16().collect();
+            let mut rc = RECT {
+                left: pad,
+                top: y_top,
+                right: dib_w,
+                bottom: y_top.saturating_add(line_h),
+            };
+            DrawTextW(
+                dc.0,
+                &mut wide,
+                &mut rc,
+                DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP,
+            );
+        }
+
+        let _ = GdiFlush();
+        let src = std::slice::from_raw_parts(bits.cast::<u8>(), byte_len);
+
+        let base_x = (pos.x.round() as i32).saturating_sub(pad);
+        let base_y = (pos.y.round() as i32).saturating_sub(pad);
+        let fg_alpha_u32 = u32::from(color.a);
+
+        if shadow {
+            for dy in 0..dib_h {
+                let row_off = (dy as usize) * (dib_w as usize) * 4;
+                let iy = base_y.saturating_add(dy).saturating_add(1);
+                if iy < 0 || iy >= img.height as i32 {
+                    continue;
+                }
+                for dx in 0..dib_w {
+                    let off = row_off + (dx as usize) * 4;
+                    let cov = (u32::from(src[off])
+                        + u32::from(src[off + 1])
+                        + u32::from(src[off + 2])
+                        + 1)
+                        / 3;
+                    if cov > 0 {
+                        let sa = ((cov * 140 * fg_alpha_u32 + 32512) / 65025) as u8;
+                        img.blend_pixel_rgba(
+                            base_x.saturating_add(dx).saturating_add(1),
+                            iy,
+                            0,
+                            0,
+                            0,
+                            sa,
+                        );
+                    }
+                }
+            }
+        }
+
+        for dy in 0..dib_h {
+            let row_off = (dy as usize) * (dib_w as usize) * 4;
+            let iy = base_y.saturating_add(dy);
+            if iy < 0 || iy >= img.height as i32 {
+                continue;
+            }
+            for dx in 0..dib_w {
+                let off = row_off + (dx as usize) * 4;
+                let cov =
+                    (u32::from(src[off]) + u32::from(src[off + 1]) + u32::from(src[off + 2]) + 1)
+                        / 3;
+                if cov > 0 {
+                    let a = ((cov * fg_alpha_u32 + 127) / 255) as u8;
+                    img.blend_pixel_rgba(
+                        base_x.saturating_add(dx),
+                        iy,
+                        color.r,
+                        color.g,
+                        color.b,
+                        a,
+                    );
+                }
+            }
+        }
+
+        drop(_bm_guard);
+        SelectObject(dc.0, old_font);
     }
 }
 

@@ -16,6 +16,7 @@ use crate::overlay::SnipMode;
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const REG_APPS_KEY: &str = "Software\\RegisteredApplications";
 const CAPABILITIES_KEY: &str = "Software\\SnipRS\\Capabilities";
+const FILE_ASSOCIATIONS: [&str; 4] = [".png", ".jpg", ".jpeg", ".bmp"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProtocolAction {
@@ -168,7 +169,7 @@ fn current_exe_path() -> SnipResult<PathBuf> {
 }
 
 /// Register SnipRS in Windows "Default Apps" (`HKCU\Software\RegisteredApplications`)
-/// for `ms-screenclip:`, `ms-screensketch:`, `.png`, and `.bmp`.
+/// for `ms-screenclip:`, `ms-screensketch:`, `.png`, `.jpg`, `.jpeg`, and `.bmp`.
 /// Uses only documented per-user HKCU keys — zero admin rights and zero system modification.
 pub fn register_default_app() -> SnipResult<PathBuf> {
     let exe = current_exe_path()?;
@@ -194,16 +195,13 @@ pub fn register_default_app() -> SnipResult<PathBuf> {
         Some("ms-screensketch"),
         "SnipRS.ScreenSketch",
     )?;
-    reg_set_sz(
-        &format!("{CAPABILITIES_KEY}\\FileAssociations"),
-        Some(".png"),
-        "SnipRS.Image",
-    )?;
-    reg_set_sz(
-        &format!("{CAPABILITIES_KEY}\\FileAssociations"),
-        Some(".bmp"),
-        "SnipRS.Image",
-    )?;
+    for ext in FILE_ASSOCIATIONS {
+        reg_set_sz(
+            &format!("{CAPABILITIES_KEY}\\FileAssociations"),
+            Some(ext),
+            "SnipRS.Image",
+        )?;
+    }
 
     // 2. Register ProgIDs under HKCU\Software\Classes
     for (prog_id, friendly, cmd, is_url) in [
@@ -306,5 +304,10 @@ mod tests {
             parse_protocol_uri("ms-screensketch:edit?isTemporary=true"),
             ProtocolAction::OpenEditor
         );
+    }
+
+    #[test]
+    fn default_app_file_associations_include_png_jpeg_and_bmp() {
+        assert_eq!(FILE_ASSOCIATIONS, [".png", ".jpg", ".jpeg", ".bmp"]);
     }
 }
