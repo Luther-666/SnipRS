@@ -1,3 +1,4 @@
+use crate::error::SnipResult;
 use crate::image_buf::ImageBuf;
 use crate::win_gdi::SurfaceCanvas;
 
@@ -281,17 +282,33 @@ impl Annotation {
     }
 }
 
+/// A crop changes the coordinate system of all subsequent marks. Store its
+/// rectangle, not a snapshot of every pixel or a clone of the preceding edits.
+#[derive(Clone, Debug)]
+enum Edit {
+    Draw(Annotation),
+    Crop(RectI),
+}
+
 /// Lightweight vector-command undo/redo history.
 #[derive(Default, Clone, Debug)]
 pub struct AnnotationStack {
-    items: Vec<Annotation>,
-    redo: Vec<Annotation>,
+    items: Vec<Edit>,
+    redo: Vec<Edit>,
 }
 
 impl AnnotationStack {
     pub fn push(&mut self, item: Annotation) {
-        self.items.push(item);
+        self.items.push(Edit::Draw(item));
         self.redo.clear();
+    }
+
+    /// Commit only after the selection succeeds, so a failed crop preserves redo.
+    pub fn apply_crop(&mut self, current: &ImageBuf, rect: RectI) -> SnipResult<ImageBuf> {
+        let cropped = current.crop(rect.left, rect.top, rect.width(), rect.height())?;
+        self.items.push(Edit::Crop(rect));
+        self.redo.clear();
+        Ok(cropped)
     }
 
     pub fn undo(&mut self) -> bool {
@@ -329,8 +346,10 @@ impl AnnotationStack {
         let max_step = self
             .items
             .iter()
-            .filter_map(|ann| match ann {
-                Annotation::Step { number, .. } => Some(*number),
+            .rev()
+            .take_while(|edit| !matches!(edit, Edit::Crop(_)))
+            .filter_map(|edit| match edit {
+                Edit::Draw(Annotation::Step { number, .. }) => Some(*number),
                 _ => None,
             })
             .max()
@@ -338,15 +357,18 @@ impl AnnotationStack {
         max_step.saturating_add(1)
     }
 
-    pub fn bake(&self, base: &ImageBuf, preview: Option<&Annotation>) -> ImageBuf {
+    pub fn bake(&self, base: &ImageBuf, preview: Option<&Annotation>) -> SnipResult<ImageBuf> {
         let mut out = base.clone();
-        for ann in &self.items {
-            render_annotation(&mut out, ann);
+        for edit in &self.items {
+            match edit {
+                Edit::Draw(ann) => render_annotation(&mut out, ann),
+                Edit::Crop(r) => out = out.crop(r.left, r.top, r.width(), r.height())?,
+            }
         }
         if let Some(p) = preview {
             render_annotation(&mut out, p);
         }
-        out
+        Ok(out)
     }
 }
 
@@ -503,10 +525,9 @@ fn draw_pen_stroke(img: &mut ImageBuf, points: &[PointF], color: Color, width: f
         return;
     }
     let radius = (width * 0.5).max(0.75);
-    if points.len() == 1 {
-        draw_capsule(img, points[0], points[0], radius, color);
-        return;
-    }
+    // Mouse-down deposits a dab before the first drag segment. Reapply both
+    // passes so the antialiased edge of the starting cap matches the live pen.
+    draw_capsule(img, points[0], points[0], radius, color);
     for seg in points.windows(2) {
         draw_capsule(img, seg[0], seg[1], radius, color);
     }
@@ -1167,18 +1188,105 @@ mod tests {
         assert!(stack.can_undo());
         assert!(!stack.can_redo());
 
-        let rendered = stack.bake(&base, None);
+        let rendered = stack.bake(&base, None).unwrap();
         assert_eq!(rendered.pixel_rgba(16, 16), Some([255, 0, 0, 255]));
 
         assert!(stack.undo());
         assert!(!stack.can_undo());
         assert!(stack.can_redo());
-        let undone = stack.bake(&base, None);
+        let undone = stack.bake(&base, None).unwrap();
         assert_eq!(undone.pixel_rgba(16, 16), Some([0, 0, 0, 255]));
 
         assert!(stack.redo());
-        let redone = stack.bake(&base, None);
+        let redone = stack.bake(&base, None).unwrap();
         assert_eq!(redone.pixel_rgba(16, 16), Some([255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn pen_replay_matches_live_dab_and_segment_across_crop() {
+        let base = ImageBuf::new_filled(32, 16, 0, 0, 0, 255).unwrap();
+        let color = Color::rgb(255, 0, 0);
+        let start = PointF { x: 8.0, y: 8.0 };
+        let end = PointF { x: 24.0, y: 8.0 };
+        let mut live = base.clone();
+        draw_capsule(&mut live, start, start, 2.0, color);
+        draw_capsule(&mut live, start, end, 2.0, color);
+        assert_eq!(live.pixel_rgba(6, 6), Some([157, 0, 0, 255]));
+
+        let mut stack = AnnotationStack::default();
+        stack.push(Annotation::Stroke {
+            points: vec![start, end],
+            color,
+            width: 4.0,
+            highlighter: false,
+        });
+        assert_eq!(stack.bake(&base, None).unwrap(), live);
+        let cropped = stack
+            .apply_crop(&live, RectI::normalized(4, 3, 28, 13))
+            .unwrap();
+        assert_eq!(cropped, live.crop(4, 3, 24, 10).unwrap());
+        assert!(stack.undo());
+        assert_eq!(stack.bake(&base, None).unwrap(), live);
+        assert!(stack.redo());
+        assert_eq!(stack.bake(&base, None).unwrap(), cropped);
+    }
+
+    #[test]
+    fn crop_history_replays_marks_in_each_coordinate_system() {
+        let base = ImageBuf::new_filled(80, 60, 7, 18, 29, 255).unwrap();
+        let mut stack = AnnotationStack::default();
+        stack.push(Annotation::Step {
+            pos: PointF { x: 30.0, y: 24.0 },
+            number: 3,
+            color: PALETTE[0],
+            radius: 12.0,
+        });
+        let marked = stack.bake(&base, None).unwrap();
+        let cropped = stack
+            .apply_crop(&marked, RectI::normalized(13, 7, 61, 47))
+            .unwrap();
+        assert_eq!(cropped, marked.crop(13, 7, 48, 40).unwrap());
+        assert_eq!(stack.next_step_number(), 1);
+        let line = Annotation::Line {
+            start: PointF { x: 1.0, y: 33.0 },
+            end: PointF { x: 42.0, y: 33.0 },
+            color: Color::rgb(0, 255, 0),
+            width: 3.0,
+        };
+        let mut drawn = cropped.clone();
+        render_annotation(&mut drawn, &line);
+        stack.push(line.clone());
+        let nested = stack
+            .apply_crop(&drawn, RectI::normalized(2, 22, 40, 39))
+            .unwrap();
+        assert_eq!(nested.pixel_rgba(10, 11), Some([0, 255, 0, 255]));
+        for expected in [&drawn, &cropped, &marked, &base] {
+            assert!(stack.undo());
+            assert_eq!(&stack.bake(&base, None).unwrap(), expected);
+        }
+        assert!(!stack.can_undo());
+        for expected in [&marked, &cropped, &drawn, &nested] {
+            assert!(stack.redo());
+            assert_eq!(&stack.bake(&base, None).unwrap(), expected);
+        }
+        assert!(!stack.can_redo());
+        assert!(stack.undo() && stack.undo() && stack.undo());
+        assert_eq!(stack.next_step_number(), 4);
+        assert!(
+            stack
+                .apply_crop(&marked, RectI::normalized(0, 0, 0, 2))
+                .is_err()
+        );
+        assert!(stack.can_redo());
+        stack.push(line);
+        assert!(!stack.can_redo());
+        assert!(stack.undo());
+        stack
+            .apply_crop(&marked, RectI::normalized(0, 0, 25, 27))
+            .unwrap();
+        assert!(!stack.can_redo());
+        stack.clear();
+        assert_eq!(stack.bake(&base, None).unwrap(), base);
     }
 
     #[test]
@@ -1195,7 +1303,7 @@ mod tests {
             width: 10.0,
             highlighter: true,
         });
-        let img = stack.bake(&base, None);
+        let img = stack.bake(&base, None).unwrap();
         let px = img.pixel_rgba(20, 20).unwrap();
         assert!(px[2] > 140 && px[2] < 190, "blue channel was {}", px[2]);
     }
@@ -1209,7 +1317,7 @@ mod tests {
             rect: RectI::normalized(0, 0, 16, 16),
             block_size: 8,
         });
-        let baked = stack.bake(&base, None);
+        let baked = stack.bake(&base, None).unwrap();
         assert_eq!(baked.pixel_rgba(0, 0), baked.pixel_rgba(2, 2));
     }
 
@@ -1259,7 +1367,7 @@ mod tests {
         assert!(bb.contains(120, 25), "blur bounds={bb:?}");
         stack.push(blur_ann);
 
-        let baked = stack.bake(&base, None);
+        let baked = stack.bake(&base, None).unwrap();
 
         // Verify multi-line text painted bright pixels inside its bounding box
         let mut bright_text_px = 0usize;
@@ -1336,14 +1444,14 @@ mod tests {
         assert!(stack.undo());
         assert!(stack.undo());
         assert!(!stack.can_undo());
-        assert_eq!(stack.bake(&base, None), base);
+        assert_eq!(stack.bake(&base, None).unwrap(), base);
 
         // Redo all 3 -> must match baked byte-for-byte
         assert!(stack.redo());
         assert!(stack.redo());
         assert!(stack.redo());
         assert!(!stack.can_redo());
-        assert_eq!(stack.bake(&base, None), baked);
+        assert_eq!(stack.bake(&base, None).unwrap(), baked);
     }
 
     #[test]

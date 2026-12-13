@@ -476,35 +476,63 @@ fn capture_monitor_wgc(hmonitor: HMONITOR) -> SnipResult<ImageBuf> {
     img
 }
 
+/// A monitor-sized frame must never redefine the requested desktop. WGC supplies
+/// only pixels, while DXGI also identifies the output in signed desktop coordinates.
+fn checked_desktop(
+    vs: VirtualScreen,
+    img: ImageBuf,
+    output: Option<RectI>,
+) -> SnipResult<(VirtualScreen, ImageBuf)> {
+    let size_matches = vs.width > 0
+        && vs.height > 0
+        && img.width == vs.width as u32
+        && img.height == vs.height as u32;
+    let bounds_match = output.is_none_or(|r| {
+        r.left == vs.x
+            && r.top == vs.y
+            && vs.x.checked_add(vs.width) == Some(r.right)
+            && vs.y.checked_add(vs.height) == Some(r.bottom)
+    });
+    if !size_matches || !bounds_match {
+        let source = match output {
+            Some(r) => format!(
+                "DXGI output ({}, {})..({}, {})",
+                r.left, r.top, r.right, r.bottom
+            ),
+            None => "Windows Graphics Capture".to_owned(),
+        };
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "Incomplete desktop capture: expected {}x{} at ({}, {}), but {source} returned {}x{}. Try capturing the active monitor instead.",
+                vs.width, vs.height, vs.x, vs.y, img.width, img.height
+            ),
+        )
+        .into());
+    }
+    Ok((vs, img))
+}
+
 /// Capture the entire virtual desktop across all monitors.
 /// Tries ultra-light GDI `BitBlt` first (0 GPU init); automatically falls back to
-/// Windows.Graphics.Capture (`CreateForMonitor(NULL)`) and DXGI Desktop Duplication
-/// on modern Windows 11 configurations where GDI screen `BitBlt` is restricted.
+/// Windows.Graphics.Capture and then DXGI Desktop Duplication.
 pub fn capture_virtual_screen() -> SnipResult<(VirtualScreen, ImageBuf)> {
     let vs = virtual_screen_bounds();
     if let Ok(img) = capture_rect_gdi(vs.x, vs.y, vs.width, vs.height) {
         return Ok((vs, img));
     }
-    if let Ok(img) = capture_monitor_wgc(HMONITOR::default()) {
-        let adjusted = VirtualScreen {
-            x: vs.x,
-            y: vs.y,
-            width: img.width as i32,
-            height: img.height as i32,
-        };
-        return Ok((adjusted, img));
+    let wgc_error = match capture_monitor_wgc(HMONITOR::default())
+        .and_then(|img| checked_desktop(vs, img, None))
+    {
+        Ok(desktop) => return Ok(desktop),
+        Err(err) => err,
+    };
+    // DuplicateOutput returns one output, not a composited desktop. Never
+    // silently drop the other monitors or change the overlay's origin.
+    match capture_monitor_dxgi(None) {
+        Ok((bounds, img)) => checked_desktop(vs, img, Some(bounds)),
+        Err(_) => Err(wgc_error),
     }
-    if let Ok((r, img)) = capture_monitor_dxgi(None) {
-        let adjusted = VirtualScreen {
-            x: r.left,
-            y: r.top,
-            width: img.width as i32,
-            height: img.height as i32,
-        };
-        return Ok((adjusted, img));
-    }
-    // Re-run GDI error or WGC error to report exact OS status
-    capture_monitor_wgc(HMONITOR::default()).map(|img| (vs, img))
 }
 
 /// Capture the single monitor currently containing the mouse cursor.
@@ -629,4 +657,66 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         ctx.windows.push(WindowTarget { rect: rel, title });
     }
     BOOL(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DESKTOP: VirtualScreen = VirtualScreen {
+        x: -3,
+        y: -1,
+        width: 7,
+        height: 4,
+    };
+    const BOUNDS: RectI = RectI {
+        left: -3,
+        top: -1,
+        right: 4,
+        bottom: 3,
+    };
+
+    fn frame(w: u32, h: u32) -> ImageBuf {
+        ImageBuf::new_filled(w, h, 1, 2, 3, 255).unwrap()
+    }
+
+    #[test]
+    fn full_frames_preserve_pixels_and_negative_desktop_origin() {
+        for output in [None, Some(BOUNDS)] {
+            let original = frame(7, 4);
+            let (vs, img) = checked_desktop(DESKTOP, original.clone(), output).unwrap();
+            assert_eq!((vs.x, vs.y, vs.width, vs.height), (-3, -1, 7, 4));
+            assert_eq!(img, original);
+        }
+    }
+
+    #[test]
+    fn single_output_must_not_replace_the_virtual_desktop() {
+        let primary = RectI::normalized(0, 0, 4, 3);
+        let err = checked_desktop(DESKTOP, frame(4, 3), Some(primary)).unwrap_err();
+        assert!(err.to_string().contains("Incomplete desktop capture"));
+        assert!(checked_desktop(DESKTOP, frame(4, 3), None).is_err());
+    }
+
+    #[test]
+    fn check_both_output_position_and_texture_dimensions() {
+        let shifted = RectI::normalized(-2, -1, 5, 3);
+        let short = RectI {
+            bottom: 2,
+            ..BOUNDS
+        };
+        for output in [shifted, short] {
+            assert!(checked_desktop(DESKTOP, frame(7, 4), Some(output)).is_err());
+        }
+        assert!(checked_desktop(DESKTOP, frame(4, 7), Some(BOUNDS)).is_err());
+        let overflow = VirtualScreen {
+            x: i32::MAX,
+            ..DESKTOP
+        };
+        let invalid = RectI {
+            left: i32::MAX,
+            ..BOUNDS
+        };
+        assert!(checked_desktop(overflow, frame(7, 4), Some(invalid)).is_err());
+    }
 }

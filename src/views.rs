@@ -11,6 +11,10 @@ use crate::storage::{AppConfig, RecentSnip};
 use crate::theme::{self, IconKind};
 use crate::win_gdi::{self, FontKind, FrameSurface, SurfaceCanvas, TextAlign};
 
+#[path = "ocr_history.rs"]
+mod ocr_history;
+pub use ocr_history::{RecentOcr, WM_RECENT_OCR};
+
 pub const DEFAULT_WINDOW_W: i32 = 1160;
 pub const DEFAULT_WINDOW_H: i32 = 740;
 pub const MIN_WINDOW_W: i32 = 820;
@@ -75,6 +79,7 @@ pub enum UiAction {
     ResetStepCounter,
 
     FocusRecentSearch,
+    ToggleRecentOcr,
     ClearRecentSearch,
     RefreshRecent,
     OpenSaveFolder,
@@ -159,6 +164,7 @@ pub struct ViewModel<'a> {
     pub config: &'a AppConfig,
     pub recent_snips: &'a [RecentSnip],
     pub recent_search: &'a str,
+    pub recent_ocr: &'a RecentOcr,
     pub recent_search_focused: bool,
     pub recent_scroll_y: i32,
     pub settings_scroll_y: i32,
@@ -918,26 +924,47 @@ fn build_editor_hits(vm: &ViewModel<'_>, sidebar_w: i32, hits: &mut Vec<UiHitIte
     }
 }
 
+const OPEN_FOLDER_W: i32 = 112;
+const REFRESH_W: i32 = 84;
+const OCR_SEARCH_W: i32 = 154;
+
+fn recent_search_bounds(win_w: i32, sidebar_w: i32) -> (i32, i32) {
+    let width = (win_w - sidebar_w - 564).clamp(156, 290);
+    let right = win_w - 14 - OPEN_FOLDER_W - 6 - REFRESH_W - 8 - OCR_SEARCH_W - 6;
+    (right - width, width)
+}
+
 fn build_recent_hits(vm: &ViewModel<'_>, sidebar_w: i32, hits: &mut Vec<UiHitItem>) -> i32 {
     let content_left = sidebar_w;
     let content_right = vm.win_w;
     let hy = 9;
     let hh = 30;
 
-    // Header right: Search input + Refresh + Open Folder
-    let open_w = 112;
-    let refresh_w = 84;
-    let search_w = if content_right - content_left >= 820 {
-        210
-    } else {
-        164
-    };
-
+    // Title, input and toggle share one geometry calculation at every sidebar width.
+    let open_w = OPEN_FOLDER_W;
+    let refresh_w = REFRESH_W;
     let open_left = content_right - 14 - open_w;
     let refresh_left = open_left - 6 - refresh_w;
-    let search_left = refresh_left - 8 - search_w;
+    let (search_left, search_w) = recent_search_bounds(content_right, content_left);
 
     if search_left > content_left + 130 {
+        hits.push(UiHitItem {
+            rect: RectI {
+                left: search_left + search_w + 6,
+                top: hy,
+                right: refresh_left - 8,
+                bottom: hy + hh,
+            },
+            label: Cow::Borrowed("Search text (OCR)"),
+            action: UiAction::ToggleRecentOcr,
+            disabled: false,
+            style: HitStyle::OutlinedBtn {
+                icon: Some(IconKind::Ocr),
+                active: vm.recent_ocr.enabled(),
+                emphasized: vm.recent_ocr.enabled(),
+                danger: false,
+            },
+        });
         hits.push(UiHitItem {
             rect: RectI {
                 left: search_left,
@@ -1006,7 +1033,7 @@ fn build_recent_hits(vm: &ViewModel<'_>, sidebar_w: i32, hits: &mut Vec<UiHitIte
 
     // Scrollable rows
     let list_vp = recent_list_viewport_rect(vm.win_w, vm.win_h, sidebar_w);
-    let filtered = filter_recent_indices(vm.recent_snips, vm.recent_search);
+    let filtered = vm.recent_ocr.indices(vm.recent_snips, vm.recent_search);
     let total_h = (filtered.len() as i32).saturating_mul(RECENT_ROW_H);
     let max_scroll = (total_h - list_vp.height()).max(0);
     let scroll_y = vm.recent_scroll_y.clamp(0, max_scroll);
@@ -1710,7 +1737,7 @@ fn render_recent_rows_pixels(
     hits: &[UiHitItem],
 ) {
     let list_vp = recent_list_viewport_rect(vm.win_w, vm.win_h, sidebar_w);
-    let filtered = filter_recent_indices(vm.recent_snips, vm.recent_search);
+    let filtered = vm.recent_ocr.indices(vm.recent_snips, vm.recent_search);
 
     if filtered.is_empty() {
         let cw = 360.min(list_vp.width() - 32).max(200);
@@ -2347,12 +2374,8 @@ fn render_editor_text(surface: &FrameSurface, vm: &ViewModel<'_>, sidebar_w: i32
 }
 
 fn render_recent_text(surface: &FrameSurface, vm: &ViewModel<'_>, sidebar_w: i32) {
-    let right_controls_w = if vm.win_w - sidebar_w >= 820 {
-        436
-    } else {
-        390
-    };
-    let title_right = (vm.win_w - right_controls_w).max(sidebar_w + 110);
+    let (search_left, _) = recent_search_bounds(vm.win_w, sidebar_w);
+    let title_right = (search_left - 12).max(sidebar_w + 110);
     surface.draw_text(
         "Recent Snips",
         RectI {
@@ -2436,7 +2459,7 @@ fn render_recent_text(surface: &FrameSurface, vm: &ViewModel<'_>, sidebar_w: i32
     );
 
     let list_vp = recent_list_viewport_rect(vm.win_w, vm.win_h, sidebar_w);
-    let filtered = filter_recent_indices(vm.recent_snips, vm.recent_search);
+    let filtered = vm.recent_ocr.indices(vm.recent_snips, vm.recent_search);
 
     if filtered.is_empty() {
         let cw = 360.min(list_vp.width() - 32).max(200);
@@ -2447,15 +2470,31 @@ fn render_recent_text(surface: &FrameSurface, vm: &ViewModel<'_>, sidebar_w: i32
             right: list_vp.left + (list_vp.width() + cw) / 2,
             bottom: list_vp.top + (list_vp.height() + ch) / 2,
         };
-        let empty_title = if vm.recent_search.trim().is_empty() {
-            "No screenshots yet"
+        let (empty_title, empty_sub) = if vm.recent_snips.is_empty() {
+            (
+                "No screenshots yet",
+                "Press PrtSc or change your save folder",
+            )
+        } else if vm.recent_ocr.searching() {
+            (
+                "Searching screenshots...",
+                "Windows OCR runs locally on this PC",
+            )
+        } else if vm.recent_ocr.all_failed() {
+            (
+                "OCR could not read these snips",
+                "Check your files and Windows OCR language pack",
+            )
+        } else if vm.recent_ocr.enabled() {
+            (
+                "No matching text",
+                "Try different words or switch to filenames",
+            )
         } else {
-            "No matching screenshots"
-        };
-        let empty_sub = if vm.recent_search.trim().is_empty() {
-            "Press PrtSc or change your save folder to see snips here"
-        } else {
-            "Try a different filename filter or press Esc to clear"
+            (
+                "No matching screenshots",
+                "Try a different filename or press Esc to clear",
+            )
         };
         surface.draw_text(
             empty_title,
@@ -2855,10 +2894,11 @@ fn render_hit_controls_text(surface: &FrameSurface, vm: &ViewModel<'_>, hits: &[
                         TextAlign::Left,
                     );
                 } else {
-                    let ph = if *focused {
-                        "| Search filename..."
-                    } else {
-                        "Search filename..."
+                    let ph = match (vm.recent_ocr.enabled(), *focused) {
+                        (true, true) => "| Search text...",
+                        (true, false) => "Search text...",
+                        (false, true) => "| Search filename...",
+                        (false, false) => "Search filename...",
                     };
                     surface.draw_text(
                         ph,
@@ -2909,7 +2949,11 @@ fn render_status_strip_text(surface: &FrameSurface, vm: &ViewModel<'_>, sidebar_
                 "Ctrl+N: New  •  Ctrl+O: Open  •  Ctrl+P: Pin".to_owned()
             }
         }
-        ActivePage::Recent => format!("{} snips in folder", vm.recent_snips.len()),
+        ActivePage::Recent if vm.recent_ocr.enabled() => vm.recent_ocr.status(),
+        ActivePage::Recent => format!(
+            "{} snips · Ctrl+F: Find · Ctrl+Shift+F: OCR",
+            vm.recent_snips.len()
+        ),
         ActivePage::Settings => "Changes save automatically".to_owned(),
     };
     let rw = surface.measure_text_width(&right_hint, FontKind::Small) + 20;

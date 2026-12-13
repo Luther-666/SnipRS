@@ -3,7 +3,7 @@
 # SnipRS
 
 **Ultra-lightweight, 100% native Rust replacement for Windows 11 Snipping Tool.**  
-*Under 850 KB binary · ~2.3 MB idle Tray RAM · 0.14 ms drag latency · Zero WebView2, XAML, WinUI, or .NET bloat.*
+*Capture, annotate, and search screenshots locally. No WebView2, XAML, WinUI, or .NET required.*
 
 [![Latest Release](https://img.shields.io/github/v/release/Luther-666/SnipRS?style=flat-square&color=22C55E&label=Release)](https://github.com/Luther-666/SnipRS/releases/latest)
 [![Build Status](https://img.shields.io/github/actions/workflow/status/Luther-666/SnipRS/release.yml?style=flat-square&label=Windows%20CI)](https://github.com/Luther-666/SnipRS/actions/workflows/release.yml)
@@ -11,11 +11,11 @@
 [![Rust](https://img.shields.io/badge/Built%20with-Native%20Rust%20%2B%20Win32-18181C?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/github/license/Luther-666/SnipRS?style=flat-square&color=3B82F6)](LICENSE)
 
-[Download Latest Release](https://github.com/Luther-666/SnipRS/releases/latest) · [Screenshots](#screenshots) · [Benchmarks](#measured-footprint-vs-windows-11-snipping-tool) · [Features](#features) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#build-from-source)
+[Download Latest Release](https://github.com/Luther-666/SnipRS/releases/latest) · [What's new in v0.3.0](https://github.com/Luther-666/SnipRS/blob/v0.3.0/CHANGELOG.md) · [Screenshots](#screenshots) · [Benchmarks](#measured-footprint-vs-windows-11-snipping-tool) · [Features](#features) · [Shortcuts](#keyboard-shortcuts) · [Build from Source](#build-from-source)
 
 <br />
 
-<img src="docs/assets/editor-preview.png" alt="SnipRS v0.2.0 Dark UI Editor" width="100%" />
+<img src="docs/assets/editor-preview.png" alt="SnipRS screenshot editor in dark mode" width="100%" />
 
 </div>
 
@@ -28,6 +28,8 @@ Windows 11's built-in Snipping Tool (`Microsoft.ScreenSketch`) ships **585+ MB**
 **SnipRS** is a clean-room native Rust rewrite built directly on pure Win32 (`HWND` + zero-copy GDI DIBSection + custom antialiased Rust 2D rasterizer), a 3-tier capture pipeline (`GDI BitBlt` → `Windows.Graphics.Capture` → `DXGI Desktop Duplication`), and lazy-loaded Windows OS OCR (`Windows.Media.Ocr`). Built to stay snappy even on low-spec laptops.
 
 ### Measured Footprint vs. Windows 11 Snipping Tool (`11.2609.15.0`)
+
+These measurements predate v0.3.0. Binary size and memory use may differ in this release.
 
 | Metric | Microsoft Snipping Tool (Idle) | SnipRS (`--tray` Idle) | Savings |
 | --- | ---: | ---: | ---: |
@@ -51,7 +53,7 @@ Windows 11's built-in Snipping Tool (`Microsoft.ScreenSketch`) ships **585+ MB**
     </td>
     <td width="37%" valign="top">
       <img src="docs/assets/installer-preview.png" alt="SnipRS Native Rust Setup Installer" width="100%" />
-      <p align="center"><sub><b>1.2 MB Native Rust Installer</b> — Per-user install (no admin UAC prompt), Start Menu/Desktop shortcuts, and clean Apps & Features uninstaller.</sub></p>
+      <p align="center"><sub><b>Native Rust Installer</b> — Per-user install (no admin UAC prompt), Start Menu/Desktop shortcuts, and clean Apps & Features uninstaller.</sub></p>
     </td>
   </tr>
 </table>
@@ -64,7 +66,7 @@ Windows 11's built-in Snipping Tool (`Microsoft.ScreenSketch`) ships **585+ MB**
 - **Rect (`PrtSc`)**: Frozen multi-monitor virtual desktop overlay with bright cutout, live `W × H px` badge, crosshair guides, and an 8× zoomed pixel loupe.
 - **Window**: Hover any visible window to snap onto exact `DWMWA_EXTENDED_FRAME_BOUNDS` without invisible shadow borders.
 - **Freeform (Lasso)**: Draw any polygon — outside pixels become transparent (preserved in PNG files and PNG clipboard).
-- **Fullscreen (`Win+PrtSc`)**: Instant full virtual-desktop capture saved & copied silently in the background.
+- **Fullscreen (`Win+PrtSc`)**: Save and copy the virtual desktop in the background. If a fallback captures only part of the desktop, SnipRS no longer treats it as a full capture.
 - **Color Picker**: 8× zoomed pixel magnifier with live `#RRGGBB` / `rgb(...)` / `hsl(...)` (`Space` or right-click cycles format; left-click copies).
 - **Delay Timer**: `0s` / `3s` / `5s` / `10s`.
 
@@ -72,7 +74,7 @@ Windows 11's built-in Snipping Tool (`Microsoft.ScreenSketch`) ships **585+ MB**
 - **Drawing & Shapes**: Antialiased **Pen**, non-compounding translucent **Highlighter**, **Arrow**, **Rectangle**, **Oval**, and **Line**.
 - **Privacy Sensors**: Smooth 3-pass Gaussian-like **Blur** sensor and classic **Mosaic / Pixelate** redaction.
 - **Text & Step Badges (`1, 2, 3`)**: Inline Unicode canvas **Text** editor (`Shift+Enter` multiline, `Ctrl+V` paste) and auto-incrementing **Step Number** badges (synced automatically with Undo/Redo).
-- **Crop & Navigation**: Interactive **Crop**, vector-command **Undo / Redo** (`Ctrl+Z` / `Ctrl+Y`) without duplicating full bitmaps in RAM, **Zoom** (`Mouse Wheel`, `Ctrl+0` Fit, `Ctrl+1` 100%), and **Pan** (`Middle-Drag` or `Space+Drag`).
+- **Crop & Navigation**: Undo a crop with `Ctrl+Z` and redo it with `Ctrl+Y`, just like an annotation. **Zoom** (`Mouse Wheel`, `Ctrl+0` Fit, `Ctrl+1` 100%), and **Pan** (`Middle-Drag` or `Space+Drag`).
 
 ### 3. Pin to Screen (`Ctrl+P`) — *Snipaste-style*
 - Pin any screenshot (with annotations) as an **Always-on-Top** borderless floating window — open as many pins as you need.
@@ -80,7 +82,7 @@ Windows 11's built-in Snipping Tool (`Microsoft.ScreenSketch`) ships **585+ MB**
 - Open pins **automatically hide** during new screenshots and reappear silently afterward so references never photobomb captures.
 
 ### 4. Dark Multi-Page Workspace, Custom Save Folder & Native JPEG
-- Clean obsidian charcoal UI with a collapsible left sidebar (**Editor**, **Recent Snips** with live filename search + 1-click `Open` / `Copy` / `Pin`, and **Settings**).
+- **Recent Snips**: Search by filename, then open, copy, or pin a result. To find words inside screenshots, turn on OCR search. It uses Windows OCR locally and keeps recognized text in memory only. Filename search works without OCR.
 - Pick any **Custom Save Folder** from **Settings**, the sidebar **Save Folder** card, or **System Tray → Change Save Folder...** (persisted in `%APPDATA%\SnipRS\config.ini`).
 - Native Windows OS **JPEG / PNG / BMP** decoding (zero extra crates, 0 MB cold-tray RAM).
 - **Zero-Bloat OCR (`Ctrl+Shift+T`)**: Lazy-calls Windows' built-in `Windows.Media.Ocr.OcrEngine` on demand.
@@ -89,6 +91,7 @@ Windows 11's built-in Snipping Tool (`Microsoft.ScreenSketch`) ships **585+ MB**
 ### 5. Always-Ready Background Tray & Close-to-Tray
 - Closing the window (`X`) **hides cleanly to the System Tray** — `PrtSc`, `Win+PrtSc`, and `Ctrl+Shift+S` stay active 24/7.
 - Left-click the Tray icon to restore SnipRS; right-click → **Exit** to quit completely.
+- **Auto-save**: Rapid captures can share a timestamp. SnipRS creates a new file for each auto-save instead of overwriting an existing screenshot.
 - **Quiet Keyboard Shortcuts** (default on): global shortcuts save & copy silently without popping open the Editor (click the tray notification balloon anytime to annotate).
 - Strict single-instance IPC: opening images or clicking shortcuts reuses the running instance cleanly with zero duplicate tray icons.
 
@@ -104,8 +107,8 @@ Windows 11's built-in Snipping Tool (`Microsoft.ScreenSketch`) ships **585+ MB**
 
 Silent unattended install/uninstall:
 ```powershell
-.\SnipRS-Setup-v0.2.0-x64.exe --silent
-.\SnipRS-Setup-v0.2.0-x64.exe --uninstall --silent
+.\SnipRS-Setup-v0.3.0-x64.exe --silent
+.\SnipRS-Setup-v0.3.0-x64.exe --uninstall --silent
 ```
 
 ### Option 2: Portable Single Executable
@@ -123,7 +126,7 @@ Download **`SnipRS-Portable-vX.Y.Z-x64.zip`** from [**Releases**](https://github
 | **Editor** | `Ctrl+N` / `Ctrl+O` | New Snip / Open `.png`, `.jpg`, `.jpeg`, `.bmp` |
 | **Editor** | `Ctrl+P` | **Pin to Screen** (Always-on-Top floating window) |
 | **Editor** | `Ctrl+C` / `Ctrl+S` | Copy (`CF_DIB` + `PNG`) / Save As |
-| **Editor** | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
+| **Editor** | `Ctrl+Z` / `Ctrl+Y` | Undo / redo annotations and crops |
 | **Editor** | `Ctrl+Shift+T` | **OCR Copy Text** (built-in Windows OS OCR) |
 | **Editor** | `Ctrl+0` / `Ctrl+1` | Zoom Fit / `100%` |
 | **Tools** | `1`–`7` | `Pen`, `HiLite`, `Arrow`, `Rect`, `Oval`, `Line`, `Mosaic` |
@@ -139,7 +142,7 @@ Download **`SnipRS-Portable-vX.Y.Z-x64.zip`** from [**Releases**](https://github
 # Launch Editor GUI
 .\sniprs.exe
 
-# Start silently in System Tray (keeps PrtSc & Win+PrtSc active at ~2.3 MB RAM)
+# Start silently in System Tray (keeps PrtSc & Win+PrtSc active)
 .\sniprs.exe --tray
 
 # Launch directly into a capture mode (rect|window|freeform|fullscreen|color)

@@ -172,6 +172,7 @@ struct EditorState {
     auto_fit: bool,
 
     recent_snips: Vec<RecentSnip>,
+    recent_ocr: views::RecentOcr,
     recent_search: String,
     recent_search_focused: bool,
     recent_scroll_y: i32,
@@ -303,6 +304,7 @@ impl EditorState {
             pan_y: 0.0,
             auto_fit: true,
             recent_snips: Vec::new(),
+            recent_ocr: views::RecentOcr::default(),
             recent_search: String::new(),
             recent_search_focused: false,
             recent_scroll_y: 0,
@@ -346,6 +348,7 @@ impl EditorState {
     }
 
     fn refresh_recent_snips(&mut self) {
+        self.recent_ocr.reset();
         self.recent_snips = storage::list_recent_snips(&self.config.save_dir, RECENT_SCAN_LIMIT);
         self.recent_scroll_y = self.recent_scroll_y.clamp(0, self.max_recent_scroll);
         self.dirty = true;
@@ -357,14 +360,8 @@ impl EditorState {
     }
 
     fn ensure_baked(&mut self) {
-        if self.baked_image.is_none()
-            && let Some(ref base) = self.base_image
-        {
-            let committed = self.annotations.bake(base, None);
-            self.baked_image = Some(committed.clone());
-            self.committed_image = Some(committed);
-            self.prev_preview_bounds = None;
-            self.dirty = true;
+        if self.baked_image.is_none() {
+            self.rebake_committed();
         }
     }
 
@@ -435,13 +432,35 @@ impl EditorState {
         }
     }
 
+    fn install_committed(&mut self, committed: ImageBuf) {
+        if self
+            .committed_image
+            .as_ref()
+            .is_some_and(|old| (old.width, old.height) != (committed.width, committed.height))
+        {
+            self.pending_crop = None;
+            self.auto_fit = true;
+            self.pan_x = 0.0;
+            self.pan_y = 0.0;
+        }
+        self.baked_image = Some(committed.clone());
+        self.committed_image = Some(committed);
+        self.prev_preview_bounds = None;
+        self.active_preview = None;
+        self.dirty = true;
+    }
+
     fn rebake_committed(&mut self) {
         if let Some(ref base) = self.base_image {
-            let committed = self.annotations.bake(base, None);
-            self.baked_image = Some(committed.clone());
-            self.committed_image = Some(committed);
-            self.prev_preview_bounds = None;
-            self.dirty = true;
+            match self.annotations.bake(base, None) {
+                Ok(committed) => self.install_committed(committed),
+                Err(e) => {
+                    // Never expose an uncropped or stale image if replay fails.
+                    self.baked_image = None;
+                    self.committed_image = None;
+                    self.status_text = format!("Could not restore edits: {e}");
+                }
+            }
         }
     }
 
@@ -660,8 +679,18 @@ impl EditorState {
         } else {
             None
         };
-        let base_dims = self.base_image.as_ref().map(|i| (i.width, i.height));
+        let base_dims = self
+            .baked_image
+            .as_ref()
+            .or(self.base_image.as_ref())
+            .map(|i| (i.width, i.height));
         let open_pin_count = pin::open_count();
+        self.recent_ocr.sync(
+            self.hwnd,
+            self.active_page == ActivePage::Recent,
+            &self.recent_snips,
+            &self.recent_search,
+        );
 
         let vm = ViewModel {
             win_w: self.win_w,
@@ -683,6 +712,7 @@ impl EditorState {
             active_text: self.active_text.as_ref(),
             config: &self.config,
             recent_snips: &self.recent_snips,
+            recent_ocr: &self.recent_ocr,
             recent_search: &self.recent_search,
             recent_search_focused: self.recent_search_focused,
             recent_scroll_y: self.recent_scroll_y,
@@ -780,7 +810,13 @@ impl EditorState {
         let candidate = if let Some(ref baked) = self.baked_image {
             Some(baked.clone())
         } else if let Some(ref base) = self.base_image {
-            Some(self.annotations.bake(base, None))
+            match self.annotations.bake(base, None) {
+                Ok(img) => Some(img),
+                Err(e) => {
+                    self.status_text = format!("Pin failed: {e}");
+                    return;
+                }
+            }
         } else {
             storage::list_recent_snips(&self.config.save_dir, 1)
                 .first()
@@ -1188,14 +1224,18 @@ impl EditorState {
             }
             UiAction::ApplyCrop => {
                 self.ensure_baked();
-                if let (Some(crop), Some(baked)) =
-                    (self.pending_crop.take(), self.baked_image.clone())
-                    && let Ok(cropped) =
-                        baked.crop(crop.left, crop.top, crop.width(), crop.height())
+                if let (Some(crop), Some(current)) =
+                    (self.pending_crop.take(), self.committed_image.as_ref())
                 {
-                    self.set_image(cropped, false);
-                    self.tool = ToolKind::Pen;
-                    self.status_text = "Cropped image".to_owned();
+                    match self.annotations.apply_crop(current, crop) {
+                        Ok(cropped) => {
+                            self.install_committed(cropped);
+                            self.next_step_number = self.annotations.next_step_number();
+                            self.tool = ToolKind::Pen;
+                            self.status_text = "Cropped image".to_owned();
+                        }
+                        Err(e) => self.status_text = format!("Crop failed: {e}"),
+                    }
                 }
             }
             UiAction::CancelCrop => {
@@ -1205,6 +1245,11 @@ impl EditorState {
             UiAction::ResetStepCounter => {
                 self.next_step_number = 1;
                 self.status_text = "Step counter reset to #1".to_owned();
+            }
+            UiAction::ToggleRecentOcr => {
+                self.recent_ocr.toggle();
+                self.recent_scroll_y = 0;
+                self.recent_search_focused = true;
             }
             UiAction::FocusRecentSearch => {
                 self.recent_search_focused = true;
@@ -1319,6 +1364,7 @@ impl EditorState {
     }
 
     fn hide_to_tray(&mut self) {
+        self.recent_ocr.reset();
         self.commit_active_text();
         self.active_preview = None;
         self.prev_preview_bounds = None;
@@ -1786,6 +1832,12 @@ unsafe extern "system" fn editor_wnd_proc(
                 if !state.window_hidden {
                     state.schedule_paint(false);
                 }
+            }
+            LRESULT(0)
+        }
+        views::WM_RECENT_OCR => {
+            if !state.window_hidden && state.active_page == ActivePage::Recent {
+                state.schedule_paint(true);
             }
             LRESULT(0)
         }
@@ -2394,6 +2446,18 @@ unsafe extern "system" fn editor_wnd_proc(
                 return LRESULT(0);
             }
 
+            if state.active_page == ActivePage::Recent && ctrl && !alt && vk == b'F' as u16 {
+                // Bit 30 marks auto-repeat. Holding the chord must not toggle OCR twice.
+                if lparam.0 & (1 << 30) == 0 {
+                    state.perform_action(if shift {
+                        UiAction::ToggleRecentOcr
+                    } else {
+                        UiAction::FocusRecentSearch
+                    });
+                }
+                return LRESULT(0);
+            }
+
             // 2. Recent Snips Search Input mode
             if state.active_page == ActivePage::Recent && state.recent_search_focused {
                 if ctrl && vk == b'V' as u16 {
@@ -2507,6 +2571,7 @@ unsafe extern "system" fn editor_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            state.recent_ocr.reset();
             // SAFETY: Exits main Win32 message loop.
             unsafe {
                 PostQuitMessage(0);
@@ -2692,6 +2757,7 @@ mod tests {
                     active_text: None,
                     config: &cfg,
                     recent_snips: &snips,
+                    recent_ocr: &views::RecentOcr::default(),
                     recent_search: "",
                     recent_search_focused: false,
                     recent_scroll_y: 0,

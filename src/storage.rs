@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{ErrorKind, Write};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
@@ -116,19 +117,47 @@ pub fn default_screenshots_dir() -> PathBuf {
     }
 }
 
-pub fn timestamped_filename(ext: &str) -> String {
+fn timestamped_stem() -> String {
     // SAFETY: GetLocalTime writes into a stack-allocated SYSTEMTIME struct.
     let st = unsafe { GetLocalTime() };
     format!(
-        "SnipRS_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}.{}",
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, ext
+        "SnipRS_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
     )
 }
 
+pub fn timestamped_filename(ext: &str) -> String {
+    format!("{}.{ext}", timestamped_stem())
+}
+
 pub fn auto_save_image(cfg: &AppConfig, img: &ImageBuf) -> SnipResult<PathBuf> {
-    fs::create_dir_all(&cfg.save_dir)?;
-    let path = cfg.save_dir.join(timestamped_filename("png"));
-    img.save_to_path(&path)?;
+    auto_save_png(&cfg.save_dir, &timestamped_stem(), img)
+}
+
+fn auto_save_png(dir: &Path, stem: &str, img: &ImageBuf) -> SnipResult<PathBuf> {
+    let png = img.encode_png()?;
+    fs::create_dir_all(dir)?;
+
+    // Reserve each candidate atomically, even if two captures finish together.
+    let mut path = dir.join(format!("{stem}.png"));
+    let mut sequence = 1_u64;
+    let mut file = loop {
+        match fs::File::create_new(&path) {
+            Ok(file) => break file,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                sequence += 1;
+                path = dir.join(format!("{stem}_{sequence}.png"));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+
+    if let Err(err) = file.write_all(&png) {
+        // Only the newly created candidate belongs to this autosave. Windows
+        // permits deletion while this handle is open (FILE_SHARE_DELETE).
+        let _ = fs::remove_file(&path);
+        return Err(err.into());
+    }
     Ok(path)
 }
 
@@ -463,7 +492,6 @@ pub fn open_folder_in_explorer(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -495,6 +523,44 @@ mod tests {
         file.write_all(bytes).expect("write test bytes");
         file.set_modified(UNIX_EPOCH + Duration::from_secs(unix_secs))
             .expect("set test file mtime");
+    }
+
+    #[test]
+    fn autosaves_in_the_same_second_keep_both_images() {
+        let tmp = TempDirGuard::new("sniprs_same_second");
+        let dir = tmp.path().join("captures");
+        let stem = "SnipRS_2026-12-13_09-25-48";
+        let first = ImageBuf::new_filled(3, 2, 255, 0, 0, 255).unwrap();
+        let second = ImageBuf::new_filled(3, 2, 0, 0, 255, 255).unwrap();
+
+        let a = auto_save_png(&dir, stem, &first).unwrap();
+        let original = fs::read(&a).unwrap();
+        let b = auto_save_png(&dir, stem, &second).unwrap();
+
+        assert_eq!(a, dir.join(format!("{stem}.png")));
+        assert_eq!(b, dir.join(format!("{stem}_2.png")));
+        assert_eq!(fs::read(&a).unwrap(), original);
+        assert_eq!(ImageBuf::load_from_path(&a).unwrap(), first);
+        assert_eq!(ImageBuf::load_from_path(&b).unwrap(), second);
+    }
+
+    #[test]
+    fn autosave_skips_existing_files_without_changing_their_contents() {
+        let tmp = TempDirGuard::new("sniprs_existing");
+        let dir = tmp.path();
+        let stem = "SnipRS_2026-12-13_09-25-48";
+        let base = dir.join(format!("{stem}.png"));
+        let next = dir.join(format!("{stem}_2.png"));
+        fs::write(&base, b"existing file").unwrap();
+        fs::write(&next, b"existing numbered file").unwrap();
+        let img = ImageBuf::new_filled(1, 1, 12, 34, 56, 255).unwrap();
+
+        let saved = auto_save_png(dir, stem, &img).unwrap();
+
+        assert_eq!(saved, dir.join(format!("{stem}_3.png")));
+        assert_eq!(ImageBuf::load_from_path(&saved).unwrap(), img);
+        assert_eq!(fs::read(base).unwrap(), b"existing file");
+        assert_eq!(fs::read(next).unwrap(), b"existing numbered file");
     }
 
     #[test]
